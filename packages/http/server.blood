@@ -1,0 +1,49 @@
+namespace blood_http
+
+/// Serve one accepted connection until close, shutdown, request cap or idle
+/// deadline. The handler returns a status for the request and fixed response
+/// content is supplied by the caller. All buffers remain caller owned.
+pub fn serve_connection(socket: Socket, mut gate: ServerGate, mut wire: [u8],
+ mut request: [u8], mut response: [u8], content: [u8], max_requests: u64,
+ idle_ns: u64, handler: |[u8], [u8]| -> u64 from {})
+ needs { Linux, std.Unsafe } fails { Error } {
+ if max_requests == 0 || idle_ns == 0 { fail Error.Invalid }
+ let buffered = 0u64
+ for _ in 0..max_requests {
+  if gate.stopping { return }
+  let now = std.perf.now_ns()
+  let deadline = if now > std.u64.MAX-idle_ns { std.u64.MAX } else { now+idle_ns }
+  let (head,_,used,total) = read_message(socket,mut wire,buffered,mut request,false,false,deadline)?
+  let method = view(wire,head.first)?
+  let path = view(wire,head.second)?
+  let status = handler(method,path)
+  if status < 200 || status > 599 { fail Error.Protocol }
+  let head_only = std.bytes.eq(method,b"HEAD")
+  if status == 204 || status == 304 {
+   let size = response_head(mut response,status,b"Response",0)?
+   write_all(socket,response[0..size],deadline)?
+  } else if head_only {
+   let size = response_head(mut response,status,b"Response",content.len())?
+   write_all(socket,response[0..size],deadline)?
+  } else { respond(socket,mut response,status,b"Response",content,deadline)? }
+  let reuse = persistence(wire,head,true)?
+  if !reuse { return }
+  if used > total { fail Error.Protocol }
+  buffered = total-used
+  for i in 0..buffered { wire[i] = wire[used+i] }
+ }
+}
+
+/// Stop accepting and drain existing connections with ServerGate.shutdown
+/// and finish. This helper owns and closes the accepted socket on every path.
+pub fn serve_one(mut gate: ServerGate, listener: Socket, mut wire: [u8],
+ mut request: [u8], mut response: [u8], content: [u8], max_requests: u64,
+ idle_ns: u64, deadline: u64, handler: |[u8], [u8]| -> u64 from {})
+ needs { Linux, std.Unsafe } fails { Error } {
+ let socket = gate.accept(listener,deadline)?
+ let result = try serve_connection(socket,mut gate,mut wire,mut request,mut response,content,max_requests,idle_ns,handler)
+ let closed = try close(move socket)
+ let _ = gate.finish()
+ result?
+ closed?
+}

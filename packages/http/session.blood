@@ -1,0 +1,226 @@
+namespace blood_http
+
+pub fn persistence(wire: [u8], head: Head, complete: bool) -> bool fails { Error } {
+ let conn = header(wire,head,b"connection")?
+ let closing = false
+ if conn is .Some(s) { closing = has_token(view(wire,s)?,b"close") }
+ complete && !(head.framing is .UntilClose) && !closing
+}
+
+/// Bounded idle sockets for a single origin. The first high-level exchange
+/// binds the pool to its Host header. Idle sockets expire on the next access.
+priv struct Idle { fd: i32, expires: u64 }
+pub linear struct ConnectionPool {
+ priv origin: Address, priv capacity: u64, priv sockets: Vec<Idle>,
+ priv idle_ns: u64, priv host: Vec<u8>,
+}
+pub fn ConnectionPool.new(origin: Address, capacity: u64) -> ConnectionPool fails { Error } {
+ if capacity > 256 { fail Error.Invalid }
+ ConnectionPool { origin, capacity, sockets: [], idle_ns: 30000000000, host: [] }
+}
+pub fn ConnectionPool.idle_timeout(mut pool: ConnectionPool, ns: u64) {
+ pool.idle_ns = ns
+}
+pub fn ConnectionPool.take(mut pool: ConnectionPool, deadline: u64) -> Socket
+ needs { Linux, std.Unsafe } fails { Error } {
+ let now = std.perf.now_ns()
+ for i in 0..pool.sockets.len() {
+  let slot = pool.sockets[i]
+  if slot.fd < 0 { continue }
+  pool.sockets[i].fd = -1
+  if slot.expires <= now {
+   let _ = try close(move Socket { fd: slot.fd })
+   continue
+  }
+  return Socket { fd: slot.fd }
+ }
+ connect(pool.origin,deadline)?
+}
+pub fn ConnectionPool.put(mut pool: ConnectionPool, move socket: Socket, reusable: bool)
+ needs { Linux, std.Unsafe } fails { Error } {
+ if !reusable || pool.idle_ns == 0 { close(move socket)?; return }
+ let now = std.perf.now_ns()
+ let expires = if now > std.u64.MAX-pool.idle_ns { std.u64.MAX } else { now+pool.idle_ns }
+ let slot = pool.sockets.len()
+ for i in 0..pool.sockets.len() {
+  if pool.sockets[i].fd < 0 { slot = i; break }
+ }
+ if slot >= pool.capacity { close(move socket)?; return }
+ let Socket { fd } = move socket
+ if slot == pool.sockets.len() { pool.sockets.push(Idle { fd, expires }) }
+ else { pool.sockets[slot] = Idle { fd, expires } }
+}
+pub fn ConnectionPool.close(move pool: ConnectionPool) needs { Linux, std.Unsafe } {
+ let ConnectionPool { sockets, .. } = move pool
+ for slot in sockets {
+  if slot.fd >= 0 { let _ = try close(move Socket { fd: slot.fd }) }
+ }
+}
+// Validate exactly one complete request before writing it to a pooled
+// connection. An incomplete body or trailing request can desynchronize reuse.
+priv fn complete_request(request: [u8], head: Head) -> bool fails { Error } {
+ let reader = BodyReader.new(head.framing,MAX_BODY)
+ let pos = head.end
+ let scratch = [0u8;4096]
+ while !reader.done() {
+  let (n,_) = reader.feed(request[pos..request.len()],mut scratch,false)?
+  if n == 0 { fail Error.Incomplete }
+  pos += n
+ }
+ if pos != request.len() { fail Error.Protocol }
+ true
+}
+/// Bind the high-level pool to the request's complete Host value.
+priv fn bind_request(mut pool: ConnectionPool, request: [u8], is_head: bool) -> bool fails { Error } {
+ let h = parse_head(request,false)?
+ let _ = complete_request(request,h)?
+ let method = view(request,h.first)?
+ if std.bytes.eq(method,b"HEAD") != is_head || std.bytes.eq(method,b"CONNECT") { fail Error.Invalid }
+ let .Some(host) = header(request,h,b"host")? else { fail Error.Protocol }
+ let value = view(request,host)?
+ if pool.host.len() == 0 {
+  for c in value { pool.host.push(c) }
+ } else {
+  if pool.host.len() != value.len() { fail Error.Invalid }
+  for i in 0..value.len() { if lower(pool.host[i]) != lower(value[i]) { fail Error.Invalid } }
+ }
+ persistence(request,h,true)?
+}
+
+pub struct ServerGate { priv maximum: u64, priv active: u64, priv stopping: bool }
+pub fn ServerGate.new(maximum: u64) -> ServerGate fails { Error } {
+ if maximum == 0 || maximum > 65536 { fail Error.Invalid }
+ ServerGate { maximum, active: 0, stopping: false }
+}
+pub fn ServerGate.admit(mut gate: ServerGate) -> bool {
+ if gate.stopping || gate.active >= gate.maximum { return false }
+ gate.active += 1
+ true
+}
+pub fn ServerGate.finish(mut gate: ServerGate) -> bool {
+ if gate.active == 0 { return false }
+ gate.active -= 1
+ true
+}
+pub fn ServerGate.shutdown(mut gate: ServerGate) { gate.stopping = true }
+pub fn ServerGate.drained(gate: ServerGate) -> bool { gate.stopping && gate.active == 0 }
+pub fn ServerGate.accept(mut gate: ServerGate, listener: Socket, deadline: u64) -> Socket
+ needs { Linux, std.Unsafe } fails { Error } {
+ if gate.stopping || gate.active >= gate.maximum { fail Error.Closed }
+ let socket = accept(listener,deadline)?
+ if !gate.admit() { let _ = try close(move socket); fail Error.Closed }
+ move socket
+}
+
+pub struct WsSession {
+ priv inbound: WsState, priv outbound: WsState, priv client: bool,
+ priv sent_close: bool, priv received_close: bool, priv maximum: u64,
+ priv in_bytes: u64, priv out_bytes: u64,
+}
+pub fn WsSession.new(client: bool, maximum: u64) -> WsSession {
+ WsSession { inbound: WsState.new(), outbound: WsState.new(), client, maximum,
+             sent_close: false, received_close: false, in_bytes: 0, out_bytes: 0 }
+}
+pub fn WsSession.receive(mut session: WsSession, wire: [u8], mut out: [u8]) -> Frame fails { Error } {
+ if session.received_close { fail Error.Closed }
+ let frame = parse_frame(wire,mut out,!session.client)?
+ if frame.opcode < 8 {
+  if session.in_bytes > session.maximum || frame.len > session.maximum-session.in_bytes { fail Error.TooLarge }
+  session.in_bytes += frame.len
+ }
+ session.inbound.consume(frame,out[0..frame.len])?
+ if frame.opcode == 8 { session.received_close = true }
+ if frame.fin && frame.opcode < 8 { session.in_bytes = 0 }
+ frame
+}
+pub fn WsSession.send(mut session: WsSession, data: [u8], opcode: u8, fin: bool, mask: Option<u32>, mut out: [u8])
+ -> u64 fails { Error } {
+ if session.sent_close || session.client != mask.is_some() { fail Error.Protocol }
+ if session.received_close && opcode != 8 { fail Error.Closed }
+ if opcode < 8 && (session.out_bytes > session.maximum || data.len() > session.maximum-session.out_bytes) { fail Error.TooLarge }
+ let n = encode_frame(mut out,data,opcode,fin,mask)?
+ let frame = Frame { fin, opcode, len: data.len(), consumed: n }
+ session.outbound.consume(frame,data)?
+ if opcode < 8 { session.out_bytes += data.len() }
+ if fin && opcode < 8 { session.out_bytes = 0 }
+ if opcode == 8 { session.sent_close = true }
+ n
+}
+pub fn WsSession.closed(session: WsSession) -> bool { session.sent_close && session.received_close }
+
+test "server admission drains after shutdown" {
+ let gate = ServerGate.new(1)?
+ assert gate.admit()
+ assert !gate.admit()
+ gate.shutdown()
+ assert !gate.drained()
+ assert gate.finish()
+ assert gate.drained() && !gate.admit() && !gate.finish()
+}
+test "websocket close handshake and message limit" {
+ let client = WsSession.new(true,2)
+ let server = WsSession.new(false,2)
+ let wire = [0u8;64]
+ let output = [0u8;64]
+ let n = client.send(b"hi",1,true,.Some(0x12345678),mut wire)?
+ let f = server.receive(wire[0..n],mut output)?
+ assert f.len == 2 && std.bytes.eq(output[0..2],b"hi")
+ assert (try client.send(b"big",1,true,.Some(1),mut wire)).is_err()
+ let n = client.send([],8,true,.Some(2),mut wire)?
+ let _ = server.receive(wire[0..n],mut output)?
+ let n = server.send([],8,true,.None,mut wire)?
+ let _ = client.receive(wire[0..n],mut output)?
+ assert client.closed() && server.closed()
+}
+
+/// Reply to a received ping with its exact payload. Supply a fresh mask on
+/// clients. The caller sends the encoded bytes through its transport.
+pub fn WsSession.pong(mut session: WsSession, payload: [u8], mask: Option<u32>, mut out: [u8])
+ -> u64 fails { Error } {
+ session.send(payload,10,true,mask,mut out)?
+}
+/// Reply to a received close. The caller selects the close payload.
+pub fn WsSession.close_reply(mut session: WsSession, payload: [u8], mask: Option<u32>, mut out: [u8])
+ -> u64 fails { Error } {
+ if !session.received_close { fail Error.Protocol }
+ session.send(payload,8,true,mask,mut out)?
+}
+test "ping pong and close prohibit subsequent data" {
+ let client = WsSession.new(true,20)
+ let server = WsSession.new(false,20)
+ let wire = [0u8;64]
+ let out = [0u8;64]
+ let n = client.send(b"ping",9,true,.Some(0x12345678),mut wire)?
+ let f = server.receive(wire[0..n],mut out)?
+ assert f.opcode == 9
+ let n = server.pong(out[0..f.len],.None,mut wire)?
+ let f = client.receive(wire[0..n],mut out)?
+ assert f.opcode == 10 && std.bytes.eq(out[0..f.len],b"ping")
+ let n = client.send([],8,true,.Some(0x87654321),mut wire)?
+ let _ = server.receive(wire[0..n],mut out)?
+ assert (try server.send(b"x",1,true,.None,mut wire)).is_err()
+ let n = server.close_reply([],.None,mut wire)?
+ let _ = client.receive(wire[0..n],mut out)?
+ assert client.closed() && server.closed()
+}
+
+test "pool rejects other hosts and honors connection close" {
+ provide { Linux, std.Unsafe } {
+ let pool = ConnectionPool.new(.V4 { ip: 0x7f000001, port: 80 },1)?
+ defer ConnectionPool.close(move pool)
+ assert bind_request(mut pool,b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n",false)?
+ assert !(bind_request(mut pool,b"GET / HTTP/1.1\r\nHost: EXAMPLE.TEST\r\nConnection: close\r\n\r\n",false)?)
+ assert (try bind_request(mut pool,b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n",false)).is_err()
+}
+}
+
+
+test "pooled requests must contain exactly one complete body" {
+ let pool = ConnectionPool.new(.V4 { ip: 0x7f000001, port: 80 },1)?
+ provide { Linux, std.Unsafe } {
+  defer ConnectionPool.close(move pool)
+  assert (try bind_request(mut pool,b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\nabc",false)).is_ok()
+  assert (try bind_request(mut pool,b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\nab",false)).is_err()
+  assert (try bind_request(mut pool,b"GET / HTTP/1.1\r\nHost: local\r\n\r\nGET / HTTP/1.1\r\nHost: local\r\n\r\n",false)).is_err()
+ }
+}

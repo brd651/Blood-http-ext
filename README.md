@@ -1,4 +1,4 @@
-# Blood HTTP
+# Blood HTTP 1.0.0
 
 A bounded HTTP/1.1 and WebSocket library for Blood 0.0.25 on Linux x86-64.
 The codec uses caller-owned buffers. The optional TCP transport uses Linux
@@ -31,7 +31,8 @@ total buffered counts. Preserve any bytes after the consumed boundary for
 the next message, including bytes after an upgrade. `exchange` sends a
 pre-encoded request and reads a response. `respond` sends a fixed-length
 response. Discard the socket after a write error because a prefix may have
-been sent. The library does not provide TLS, DNS lookup or connection pooling.
+been sent. For persistent connections, use the pool below. The optional
+[DNS adapter](adapters/dns/) resolves a host via Blood-dns.
 
 ## WebSocket
 
@@ -70,3 +71,81 @@ For a separate static build, set `RUNTIME` to a local blood-runtime 1.15.0
 checkout and run `make static` with GNU binutils installed. The default
 path is `../blood-runtime`. The target links the example with the native
 Blood Linux host and checks the executable for dynamic dependencies.
+
+## 1.0 API
+
+`BodyReader.new` accepts the framing from `parse_head` and a total
+payload limit. Call `feed` with the available wire bytes and a reusable
+output slice. It returns consumed and produced counts. Retain unconsumed
+input, deliver produced bytes before reading more, and call until `done`.
+This interface can be fed from a cleartext socket or an existing Blood-TLS
+transport. The incremental chunk decoder accepts bounded chunk extensions and validates trailers.
+A failed reader must be discarded.
+
+`ConnectionPool` keeps bounded idle connections for one explicit address.
+Return a socket only after consuming the entire response and checking
+`persistence`. Close failed or stale sockets. The caller owns checked-out
+sockets. `ServerGate` bounds admission and tracks outstanding work through
+shutdown. Call `finish` after each accepted connection has been closed.
+`WsSession` tracks fragmentation, UTF-8, message limits and close state
+in both directions. The caller handles ping/pong and supplies fresh random
+client masks.
+
+The transport interface is byte-oriented. Use the existing Blood-TLS
+project for encrypted connections. No TLS implementation is included here.
+
+`HeadReader.feed` collects only through the header terminator into a
+persistent caller buffer. Finish with `finish` to validate the header and
+obtain the framing. Keep the same buffer across feeds. BodyReader handles
+the remaining bytes with bounded output and an explicit total limit.
+The native suite includes a 64 MiB body through reusable 64 KiB buffers.
+
+`ConnectionPool.exchange` sends a complete encoded request and receives a
+bounded response, skipping informational responses. For streaming, use
+`read_response_head` and `BodyReader` with caller-owned buffers. A successful
+upgrade or CONNECT transfers the socket and any buffered bytes to the caller.
+`serve_connection` serves bounded persistent requests with an idle deadline.
+`serve_one` owns the accepted socket and updates the admission gate. Shutdown
+stops new admissions and drains active connections through `finish`.
+
+For externally owned Blood-TLS connections, use `WriteCursor` to acknowledge
+partial writes and `HeadReader` / `BodyReader` to process decrypted input.
+The caller retains the TLS connection and drives its readiness. The native
+suite exercises this byte transport with simulated short writes and a response.
+
+`stream_body` drives a cleartext socket into a bounded consumer callback
+with caller-provided wire and output buffers. It preserves pipelined bytes
+at the start of the wire buffer and returns their count. Copy or consume
+header fields before calling because the wire buffer is reused. A consumer
+that returns false aborts the operation and the connection must be closed.
+For TLS, drive the same BodyReader with decrypted bytes from the existing
+connection and apply backpressure when the consumer is full.
+
+The high-level pool binds to the first request's Host header, rejects a
+different host, validates the HEAD flag and honors Connection: close.
+Its default idle timeout is 30 seconds. Set `idle_timeout` in nanoseconds
+to change it, or zero to disable caching. Expired sockets close on checkout.
+Low-level take/put callers remain responsible for origin and response
+ownership. The pool does not automatically retry a failed request.
+
+The server suppresses bodies for HEAD, 204 and 304 responses. WebSocket
+sessions expose `pong` for echoing a ping payload and `close_reply` for
+the close handshake. After receiving close, sending application data fails.
+
+For large fixed-length uploads and responses, encode only the head with
+`stream_request_head` or `stream_response_head` and stream the content
+separately. `HeadReader.finish` can accept request headers above the 1 MiB
+body threshold. Set an explicit limit in `BodyReader`. The buffered helpers
+retain their original limits.
+
+The [blood_http_dns adapter](adapters/dns/) resolves an explicit address
+family and port with a caller-provided resolver. Use the original host
+in the request and keep a separate pool for each origin. See the
+[loopback application](tests/adapters.py) for the full workspace setup.
+
+## Release checks
+
+Run `make qualify` to build and check the 1.0.0 artifacts. See the
+[compatibility and validation notes](docs/validation.md) for migration,
+optional test dependencies and known limits. The
+[core API snapshot](docs/api-1.0.txt) records the package grants and declarations.

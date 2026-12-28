@@ -1,0 +1,21 @@
+namespace blood_http_dns
+
+/// Retain the original authority in Host and reuse the lookup deadline for connect.
+pub struct Targets { pub addresses: Vec<blood_http.Address>, pub ttl: u32 }
+pub fn destinations(mut resolver: blood_dns.Resolver, host: [u8], port: u16,
+                    kind: blood_dns.QueryType, deadline: u64) -> Targets
+ needs { blood_dns.Linux, std.Unsafe } fails { blood_dns.Error } {
+ if port == 0 { fail blood_dns.Error.Invalid }
+ let name = blood_dns.Name.parse(host)?
+ let answers = resolver.addresses(name,kind,deadline)?
+ let addresses: Vec<blood_http.Address> = []
+ for i in 0..answers.len() {
+  if answers.get(i) is .Some(ip) {
+   match ip {
+    .V4 { addr } => addresses.push(.V4 { ip: addr, port }),
+    .V6 { hi, lo } => addresses.push(.V6 { hi, lo, port, scope: 0 }),
+   }
+  }
+ }
+ Targets { addresses, ttl: answers.ttl }
+}

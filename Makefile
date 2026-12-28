@@ -32,3 +32,27 @@ static: check
 	readelf -lWd .work/static/$(DEMO) > .work/static/elf.txt
 	! grep -E 'INTERP|NEEDED' .work/static/elf.txt
 	cd .work/static && timeout 90 ./$(DEMO)
+
+.PHONY: api package
+api: check
+	python3 tools/release.py
+
+package:
+	$(MAKE) api
+	$(MAKE) verify
+	$(MAKE) static
+	python3 tools/release.py --bundle "$(RUNTIME)"
+
+.PHONY: interop
+interop: check
+	python3 tests/interop.py
+
+DNS ?= ../blood-dns
+.PHONY: adapters
+adapters: check
+	DNS="$(abspath $(DNS))" RUNTIME="$(abspath $(RUNTIME))" python3 tests/adapters.py
+
+.PHONY: qualify
+qualify:
+	$(MAKE) package
+	$(MAKE) interop adapters

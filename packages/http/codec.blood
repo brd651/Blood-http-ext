@@ -73,6 +73,9 @@ priv fn decimal(data: [u8]) -> u64 fails { Error } {
 }
 /// Parse one complete header section. Bytes after end belong to the body or next message.
 pub fn parse_head(data: [u8], response: bool) -> Head fails { Error } {
+ parse_head_limit(data,response,MAX_BODY)?
+}
+priv fn parse_head_limit(data: [u8], response: bool, request_limit: u64) -> Head fails { Error } {
  let line = line_end(data,0)?
  let a = 0u64
  while a < line && data[a] != 32 {
@@ -136,7 +139,7 @@ pub fn parse_head(data: [u8], response: bool) -> Head fails { Error } {
  let framing = if response && (status < 200 || status == 204 || status == 304) { Framing.Empty }
  else if chunked { Framing.Chunked }
  else if length is .Some(n) {
-  if !response && n > MAX_BODY { fail Error.TooLarge }
+  if !response && n > request_limit { fail Error.TooLarge }
   Framing.Fixed { len: n }
  } else if response { Framing.UntilClose } else { Framing.Empty }
  Head { first, second, third, headers_start, end: pos, framing }
