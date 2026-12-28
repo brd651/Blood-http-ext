@@ -78,6 +78,7 @@ priv fn bind_request(mut pool: ConnectionPool, request: [u8], is_head: bool) -> 
  if std.bytes.eq(method,b"HEAD") != is_head || std.bytes.eq(method,b"CONNECT") { fail Error.Invalid }
  let .Some(host) = header(request,h,b"host")? else { fail Error.Protocol }
  let value = view(request,host)?
+ let _ = plaintext_target(request,h,value)?
  if pool.host.len() == 0 {
   for c in value { pool.host.push(c) }
  } else {

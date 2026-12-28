@@ -1,4 +1,70 @@
-# Blood HTTP 1.2.0
+# Blood HTTP 1.3.0
+
+Validate request authority and target forms. Centralize body and tunnel
+rules, interim responses and expectations. Bound WebSocket upgrades,
+origin pools, grouped capacity and cancellable waiters. Add redirect
+decisions, trailer access and optional verified TLS connection reuse.
+
+Handle `Busy` and `Cancelled` in exhaustive error matches. `Checkout.detach`
+now needs `Linux` and `std.Unsafe` to return its permit. Allow one eventfd
+per cleartext pool and a duplicate per active checkout. Rebuild credentials
+after cross-origin redirects. Rotate the relevant binding generation
+whenever the trust set, client credentials, DNS or address list changes.
+
+## HTTP/1.1 protocol and pool contracts
+
+Request parsing validates Host and target form before dispatch. Use
+`request_authority` for routing authority and `request_path` for the path
+and query. Absolute-form uses the URI authority. CONNECT requires an explicit
+port and OPTIONS permits the asterisk form. Bracketed IPv6 literals are checked.
+The formatter uses the same validation.
+
+`response_body` distinguishes informational replies, upgrade, tunnel, empty
+and payload responses. A 205 response carries zero content and a persistent
+response is explicitly delimited. HEAD suppresses content. A successful
+CONNECT or 101 requires an explicit handoff of the transport and buffered
+bytes. The simple server refuses a successful CONNECT.
+
+`ServerStream.inform` preserves request state. Check `expectation` after
+headers and before waiting for a body. Send 100 when appropriate or call
+`refuse` with a final status and close. Only a final response completes the
+ordinary session. `handoff` ends HTTP ownership after the caller validates
+the upgrade or tunnel. Track upgraded owners with `UpgradeRegistry`, send
+close frames during drain and close transports by their recorded deadline.
+`websocket_client_frame` obtains a fresh mask from the OS.
+
+`OriginPool.limits` bounds active and total connections. Use
+`OriginPool.release` with `reusable=false` on failed checkouts so the active
+count is returned. `OriginPool.discard` and `OriginPool.detach` reconcile
+immediately. Legacy `close_checkout` and `Checkout.detach` return permits
+through an eventfd, reconciled on the next pool operation. Each pool may hold
+one notification descriptor and each checkout one duplicate while active.
+`PoolWaitQueue` offers bounded FIFO admission
+with cancellation and absolute deadlines. Poll it on resource release or
+deadline wakeup. `PoolGroup` and `GroupedPool` reserve aggregate capacity
+across cleartext origins. Close grouped pools through their issuing group.
+Group capacity counts connection slots. Include notification descriptors in
+the process descriptor budget. Limits cannot be raised above a group ceiling
+or reduced below the currently held slots.
+Connect attempts share the original deadline and allow a stalled address to
+fall back when alternatives remain.
+
+`BodyReader.trailers` returns validated trailer fields after completion.
+`RedirectPolicy` supplies bounded, opt-in decisions for safe requests and
+303 transitions. Cross-origin decisions require explicit permission and
+instruct the caller to remove credentials and cookies. Rebuild headers for
+the new authority. No redirects or cookie storage occur automatically.
+
+The optional TLS adapter provides `SecurePool` and `SecureGroup`.
+Bind the original authority, port, DNS generation, expiry, trust and identity
+generations and an address generation. On a fresh ticket establish a verified
+stream using the matching provider configuration. Release the ticket with
+the stream after a complete exchange or abandon it after a failed handshake
+or a consumed stream. Drain before closing and return all tickets. Rotating a
+binding retires idle streams and prevents old active streams returning to the
+pool. Use `bind_zero` only for a DNS result with TTL zero, then acquire with
+`once=true` for its single uncached exchange. No plaintext fallback is used.
+Authorize protected requests against current policy on every request.
 
 [Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
 
@@ -184,7 +250,7 @@ with the existing provider and local peers.
 
 ## Release checks
 
-Run `make qualify` to build and check the 1.2.0 artifacts. See the
+Run `make qualify` to build and check the 1.3.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[API snapshot](docs/api-1.2.txt) records the package grants and declarations.
+[API snapshot](docs/api-1.3.txt) records the package grants and declarations.

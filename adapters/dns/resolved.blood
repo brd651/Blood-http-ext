@@ -12,6 +12,10 @@ pub fn resolve_targets(mut resolver: blood_dns.Resolver, host: [u8], port: u16,
  if port == 0 { fail blood_dns.Error.Invalid }
  let name = blood_dns.Name.parse(host)?
  let result = resolver.resolve_host(name,deadline,config_generation)
+ targets_from(move result,port)
+}
+/// Also accepts a HostLookup result from the optional asynchronous resolver.
+pub fn targets_from(move result: blood_dns.ResolvedHost, port: u16) -> ResolvedTargets {
  let addresses: Vec<blood_http.Address> = []
  if result.ipv4 is .Found { answers, .. } {
   for i in 0..answers.len() {

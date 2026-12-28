@@ -18,3 +18,21 @@ the restored copy, recovers the last committed generation and serves its
 summary while a one-slot storage queue is full. It cancels the two DNS
 subscriptions independently, drains the queue and checks that all reserved
 jobs, bytes and descriptors have returned to zero.
+
+## Connection reuse and metadata
+
+The native consumer checks multiple requests on a single verified stream
+and independently advances the trust, client identity, address and DNS
+generations while a ticket is active. An old ticket cannot repopulate the
+idle list. Additional checks cover one-use TTLs, draining and capacity.
+The caller also advances the trust generation when notified of a server
+certificate replacement. After checking that reuse was refused, the fixture
+reconnects with a new server leaf, a changed root set, a distinct client
+certificate and pin, a second loopback address or a fresh DNS generation.
+Each case changes one policy independently. Production reload notifications
+remain the responsibility of the deploying service.
+
+The sibling `recording` test belongs to the combined native workspace.
+It writes BCS1 segments with FCS and signed interface time metadata, builds
+a two-frame LZ4 recording, publishes and restores an index with a fixture MAC,
+then seeks each extent and compares the decoded metadata and bytes.

@@ -4,7 +4,7 @@ namespace blood_http
 pub enum BodyPhase { Fixed, UntilClose, Size, Extension, SizeLF, Data, DataCR, DataLF, Trailer, Done }
 pub struct BodyReader {
  priv phase: BodyPhase, priv remaining: u64, priv total: u64, priv limit: u64,
- priv number: u64, priv digits: u64, priv line: Vec<u8>, priv trailer_bytes: u64,
+ priv number: u64, priv digits: u64, priv line: Vec<u8>, priv trailer_bytes: u64, priv trailers: Vec<u8>,
 }
 pub fn BodyReader.new(framing: Framing, limit: u64) -> BodyReader {
  let phase = BodyPhase.Done
@@ -16,10 +16,15 @@ pub fn BodyReader.new(framing: Framing, limit: u64) -> BodyReader {
   .UntilClose => { phase = BodyPhase.UntilClose },
  }
  if phase is .Fixed && remaining == 0 { phase = BodyPhase.Done }
- BodyReader { phase, remaining, total: 0, limit, number: 0, digits: 0, line: [], trailer_bytes: 0 }
+ BodyReader { phase, remaining, total: 0, limit, number: 0, digits: 0, line: [], trailer_bytes: 0, trailers: [] }
 }
 pub fn BodyReader.done(r: BodyReader) -> bool { r.phase is .Done }
 pub fn BodyReader.total(r: BodyReader) -> u64 { r.total }
+/// Validated trailer fields, available only after the entire body completes.
+pub fn BodyReader.trailers(r: BodyReader) -> [u8] from { r } fails { Error } {
+ if !r.done() { fail Error.Incomplete }
+ r.trailers.view_of()
+}
 priv fn stream_hex(c: u8) -> u64 {
  if c >= 48 && c <= 57 { return (c-48).to_u64() }
  if c >= 65 && c <= 70 { return (c-65+10).to_u64() }
@@ -85,6 +90,9 @@ pub fn BodyReader.feed(mut r: BodyReader, input: [u8], mut output: [u8], eof: bo
       let (name,_) = header_parts(bytes,0,n-2)?
       if eq_ci(view(bytes,name)?,b"content-length") || eq_ci(view(bytes,name)?,b"transfer-encoding") ||
          eq_ci(view(bytes,name)?,b"host") { fail Error.Protocol }
+      if eq_ci(view(bytes,name)?,b"connection") || eq_ci(view(bytes,name)?,b"authorization") ||
+         eq_ci(view(bytes,name)?,b"trailer") || eq_ci(view(bytes,name)?,b"upgrade") { fail Error.Protocol }
+      for c in r.line { r.trailers.push(c) }
      }
      r.line.clear()
     }

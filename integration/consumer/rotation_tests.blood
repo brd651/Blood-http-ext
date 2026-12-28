@@ -1,0 +1,103 @@
+namespace blood_integration
+
+priv fn pooled_request(move stream: tls.io.Stream, expected: [u8], until: u64) -> tls.io.Stream
+ needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { blood_http_tls.Error } {
+ let sent = blood_http_tls.Progress.new()
+ let request = b"GET /pooled HTTP/1.1\r\nHost: archive.test\r\n\r\n"
+ let conn = blood_http_tls.send(move stream,request,mut sent,until)?
+ let body = std.bytes.Bytes.new()
+ let (next,eof) = blood_http_tls.receive(move conn,mut body,until)?
+ if eof || !sent.flushed || !((try check_response(body.view_of(),expected)) is .Ok(true)) {
+  next.close()
+  fail blood_http_tls.Error.Protocol
+ }
+ move next
+}
+
+priv fn pooled_reply(move stream: tls.io.Stream, pin: [u8;32], required: bool,
+ wire: [u8], until: u64) -> tls.io.Stream
+ needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { blood_http_tls.Error } {
+ let req = std.bytes.Bytes.new()
+ let (peer,eof) = blood_http_tls.receive(move stream,mut req,until)?
+ let pins: Vec<[u8;32]> = [pin]
+ if eof || (required && !blood_http_tls.authorized(peer,pins.view_of(),wall())) ||
+  !std.bytes.eq(req.view_of(),b"GET /pooled HTTP/1.1\r\nHost: archive.test\r\n\r\n") {
+  peer.close()
+  fail blood_http_tls.Error.Protocol
+ }
+ let sent = blood_http_tls.Progress.new()
+ blood_http_tls.send(move peer,wire,mut sent,until)?
+}
+
+priv fn binding(port: u16, until: u64, mode: u8) -> blood_http_tls.Binding {
+ blood_http_tls.Binding { authority: "archive.test", port,
+  dns_generation: if mode == 10 { 13 } else { 12 }, expires_at_ns: until,
+  trust_generation: if mode == 7 { 6 } else if mode == 11 { 7 } else { 5 },
+  identity_generation: if mode == 8 { 8 } else { 7 } }
+}
+
+priv fn empty_slot(mut pool: blood_http_tls.SecurePool, b: blood_http_tls.Binding,
+ addr: u64, now: u64, once: bool) -> bool
+ needs { std.sys.Net } fails { blood_http_tls.PoolError } {
+ let (ticket,slot) = pool.acquire(b,addr,now,once)?
+ pool.abandon(move ticket)
+ match move slot {
+  .Some(old) => { old.close(); false },
+  .None => true,
+ }
+}
+
+priv fn reuse_and_rotate(move conn: tls.io.Stream, port: u16, mode: u8, expected: [u8],
+ until: u64) -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock }
+ fails { blood_http_tls.PoolError, blood_http_tls.Error } {
+ let pool = blood_http_tls.SecurePool.new(1,1) catch { e => { conn.close(); fail e } }
+ defer pool.close()
+ let original = binding(port,until,0)
+ pool.bind(original,1) catch { e => { conn.close(); fail e } }
+ let (first,slot) = pool.acquire(original,1,std.sys.Clock.now(),false) catch {
+  e => { conn.close(); fail e }
+ }
+ match move slot {
+  .Some(unexpected) => { unexpected.close(); conn.close(); pool.abandon(move first); return false },
+  .None => (),
+ }
+ let back = pooled_request(move conn,expected,until) catch { e => { pool.abandon(move first); fail e } }
+ pool.release(move first,move back,true,std.sys.Clock.now())
+ let (active,again) = pool.acquire(original,1,std.sys.Clock.now(),false)?
+ let reused = match move again {
+  .Some(saved) => move saved,
+  .None => { pool.abandon(move active); return false },
+ }
+ let full = try empty_slot(mut pool,original,1,std.sys.Clock.now(),false)
+ let answer = pooled_request(move reused,expected,until) catch { e => { pool.abandon(move active); fail e } }
+ // Refresh a single policy field while the request still owns its ticket.
+ let fresh = binding(port,until,mode)
+ let addr = if mode == 9 { 2u64 } else { 1u64 }
+ pool.bind(fresh,addr) catch { e => { answer.close(); pool.abandon(move active); fail e } }
+ pool.release(move active,move answer,true,std.sys.Clock.now())
+ if !(full is .Err(.Busy)) || pool.active() != 0 { return false }
+ if !empty_slot(mut pool,fresh,addr,std.sys.Clock.now(),false)? { return false }
+ let stale = try empty_slot(mut pool,original,1,std.sys.Clock.now(),false)
+ let expired = try empty_slot(mut pool,fresh,addr,until,false)
+ pool.drain()
+ let closed = try empty_slot(mut pool,fresh,addr,std.sys.Clock.now(),false)
+ stale is .Err(.Stale) && expired is .Err(.Stale) && closed is .Err(.Closed)
+}
+
+test "zero TTL admission is explicit, consumed once and isolated by epoch" {
+ provide { std.sys.Net.Live } {
+  let pool = blood_http_tls.SecurePool.new(1,1)?
+  defer pool.close()
+  let b = binding(443,31,0)
+  pool.bind(b,1)?
+  assert (try empty_slot(mut pool,b,1,32,true)) is .Err(.Stale)
+  assert (try pool.bind_zero(b,1,5,32)) is .Err(.Invalid)
+  pool.bind_zero(b,2,0,32)?
+  assert empty_slot(mut pool,b,2,32,true)?
+  pool.bind_zero(b,2,0,32)?
+  assert (try empty_slot(mut pool,b,2,32,true)) is .Err(.Stale)
+  pool.bind_zero(b,3,0,33)?
+  assert empty_slot(mut pool,b,3,33,true)?
+  assert pool.active() == 0
+ }
+}

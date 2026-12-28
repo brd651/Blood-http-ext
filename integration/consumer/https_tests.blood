@@ -22,11 +22,14 @@ priv fn root_cert() -> Vec<u8> fails { tls.CertWriteError } {
   serial: serial(1), validity: validity() })?
 }
 priv fn identity(root: [u8]) -> tls.TlsServer fails { tls.CertWriteError,tls.ServerConfigError } {
- let leaf = tls.cert_leaf_p256("archive.test",validity(),root,key(11),key(12),serial(2))?
+ identity_for(root,12,2)?
+}
+priv fn identity_for(root: [u8], secret: u8, version: u8) -> tls.TlsServer fails { tls.CertWriteError,tls.ServerConfigError } {
+ let leaf = tls.cert_leaf_p256("archive.test",validity(),root,key(11),key(secret),serial(version))?
  let chain = tls.cert_pem(leaf.view_of())
  let ca = tls.cert_pem(root)
  chain.push_bytes(ca.view_of())
- let pem = tls.p256_pkcs8_pem(key(12))?
+ let pem = tls.p256_pkcs8_pem(key(secret))?
  defer { std.crypto.Wipe.wipe_in_place(mut pem) }
  let id = tls.ServerIdentity.from_pem(chain.view_of(),pem.view_of(),["archive.test"])?
  tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: .Some(0), alpn: ["http/1.1"] })?
@@ -43,20 +46,26 @@ priv fn check_response(wire: [u8], expected: [u8]) -> bool fails { blood_http.Er
  read+used == wire.len() && response.done() && written == 36 && std.bytes.eq(out,expected)
 }
 
-// Modes 0 and 1 use HTTPS and mTLS respectively. Modes 2–6 must fail.
+// Modes 0 and 1 use HTTPS and mTLS respectively. Modes 2–6 must fail. Modes 7–11 exercise pool rotation.
+// Modes 12 and 13 reconnect with a changed trust store or client identity.
 priv fn client(ip: u32, port: u16, mode: u8, root: [u8], leaf: [u8], expected: [u8],
  until: u64) -> Result<bool,str> needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
  try {
   let roots = tls.TrustStore.new()
   if mode != 3 { roots.insert_der(root)? }
+  if mode == 12 {
+   let additional = tls.cert_ca_p256(tls.CertAuthority { common_name: "Second fixture", key: key(21),
+    serial: serial(8), validity: validity() })?
+   roots.insert_der(additional.view_of())?
+  }
   let name = if mode == 2 { "wrong.test" } else { "archive.test" }
   let now = if mode == 4 { std.time.Timestamp { ns: 2000000000000000000i64 } } else { wall() }
   let cfg = tls.ClientConfig { server_name: .Dns { name }, roots, alpn: ["http/1.1"] }
   let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip),port)
   let fd = blood_http_tls.connect(addr,until)?
   let start: tls.TlsHandshake = try {
-   if mode == 1 || mode == 6 {
-    let pem = tls.p256_pkcs8_pem(key(13))?
+   if mode == 1 || mode == 6 || mode == 8 || mode == 13 {
+    let pem = tls.p256_pkcs8_pem(key(if mode == 13 { 14 } else { 13 }))?
     defer { std.crypto.Wipe.wipe_in_place(mut pem) }
     let chain = tls.cert_pem(leaf)
     let id = tls.ClientIdentity.from_pem(chain.view_of(),pem.view_of())?
@@ -65,6 +74,9 @@ priv fn client(ip: u32, port: u16, mode: u8, root: [u8], leaf: [u8], expected: [
   } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
   let hs = tls.io.Handshake.from_client_handshake(move start,move fd,0,10000)
   let connection = blood_http_tls.establish(move hs,until,false)?
+  if mode >= 7 && mode <= 11 {
+   return Result.Ok(reuse_and_rotate(move connection,port,mode,expected,until)?)
+  }
   let sent = blood_http_tls.Progress.new()
   let request = b"GET /summary HTTP/1.1\r\nHost: archive.test\r\nConnection: close\r\n\r\n"
   let conn = blood_http_tls.send(move connection,request,mut sent,until)?
@@ -90,7 +102,7 @@ priv fn serve(listener: std.os.Fd, srv: tls.TlsServer, mode: u8, root: [u8], pin
   let wire = [0u8;256]
   let n = blood_http.response_head(mut wire,200,b"OK",summary.len())?
   for i in 0..summary.len() { wire[n+i] = summary[i] }
-  let required = mode == 1 || mode == 5 || mode == 6
+  let required = mode == 1 || mode == 5 || mode == 6 || mode == 8
   let roots = tls.TrustStore.new()
   roots.insert_der(root)?
   let fd = blood_http_tls.accept(listener,until)?
@@ -99,6 +111,12 @@ priv fn serve(listener: std.os.Fd, srv: tls.TlsServer, mode: u8, root: [u8], pin
    tls.io.Handshake.from_server_manual(move hs,move fd)
   } else { tls.io.Handshake.server_manual(srv,move fd,[62u8;32]) }
   let conn = blood_http_tls.establish(move hs,until,required)?
+  if mode >= 7 {
+   let a = pooled_reply(move conn,pin,required,wire[0..n+summary.len()],until)?
+   let b = pooled_reply(move a,pin,required,wire[0..n+summary.len()],until)?
+   b.close()
+   return Result.Ok(true)
+  }
   let request = std.bytes.Bytes.new()
   let (peer,eof) = blood_http_tls.receive(move conn,mut request,until)?
   let pins: Vec<[u8;32]> = if mode == 6 { [[0u8;32]] } else { [pin] }
@@ -143,10 +161,20 @@ test "combined recording recovery, discovery, HTTPS and required client identity
   tls.hash_into(.Sha256,leaf.view_of(),mut pin)
   let srv = identity(root.view_of())?
   defer srv.close()
+  let replacement = identity_for(root.view_of(),15,4)?
+  defer replacement.close()
+  let new_leaf = tls.cert_client_p256("other.test",validity(),root.view_of(),key(11),key(14),serial(5))?
+  let new_pin = [0u8;32]
+  tls.hash_into(.Sha256,new_leaf.view_of(),mut new_pin)
+  assert !std.bytes.eq(pin,new_pin)
   let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 8 })?
   defer std.sys.Net.close_quiet(move listener)
   std.sys.Net.set_nonblocking(listener,true)?
   let port = std.sys.Net.local_port(listener)?
+  let alternate = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000002),port),
+   std.sys.ListenOptions { backlog: 8 })?
+  defer std.sys.Net.close_quiet(move alternate)
+  std.sys.Net.set_nonblocking(alternate,true)?
   let dns = blood_dns.Server.V4 { ip: 0x7f000001, port: LOCAL_DNS_PORT }
   let resolver = blood_dns.Resolver.new([dns],1,2000000000)?
   let shared = blood_dns.ResolverCoordinator.new(1,2)?
@@ -154,7 +182,7 @@ test "combined recording recovery, discovery, HTTPS and required client identity
   let host = blood_dns.Name.parse(b"archive.test")?
   let owner = shared.subscribe(dns,host,.A,1,when,when)?
   let other = shared.subscribe(dns,host,.A,1,when,when)?
-  for mode in 0u8..7u8 {
+  for mode in 0u8..12u8 {
    let until = std.sys.Clock.now()+10000000000
    let results = blood_http_dns.resolve_targets(mut resolver,b"archive.test",port,until,mode.to_u64()+1)?
    assert results.addresses.len() == 1
@@ -163,19 +191,34 @@ test "combined recording recovery, discovery, HTTPS and required client identity
    let .V4 { ip, .. } = results.addresses[0] else { assert false; return }
    assert ip == 0x7f000001
    let (answer,done) = scope {
-    let request = fork { client(ip,port,mode,root.view_of(),leaf.view_of(),summary,until) }
+    let request = fork {
+     let first = client(ip,port,mode,root.view_of(),leaf.view_of(),summary,until)
+     // The pool has rejected the stale ticket. Establish a fresh connection
+     // with the new policy under the original end-to-end deadline.
+     if mode >= 7 && first is .Ok(true) {
+      let next_ip = if mode == 9 { 0x7f000002u32 } else { ip }
+      let next_mode = if mode == 8 { 13u8 } else if mode == 7 { 12u8 } else { 0u8 }
+      client(next_ip,port,next_mode,root.view_of(),new_leaf.view_of(),summary,until)
+     } else { first }
+    }
     if mode == 0 {
      assert shared.cancel(owner) && shared.fd(other).is_some()
      assert shared.cancel(other) && shared.fd(other).is_none()
      assert !queue.drained()
     }
     let answer = serve(listener,srv,mode,root.view_of(),pin,summary,until)
+    if mode >= 7 && answer is .Ok(true) {
+     if mode == 8 { answer = serve(listener,srv,1,root.view_of(),new_pin,summary,until) }
+     else if mode == 9 { answer = serve(alternate,srv,0,root.view_of(),pin,summary,until) }
+     else if mode == 11 { answer = serve(listener,replacement,0,root.view_of(),pin,summary,until) }
+     else { answer = serve(listener,srv,0,root.view_of(),pin,summary,until) }
+    }
     let done = std.tasks.Task.join<Result<bool,str>,std.tasks.NoError>(move request)
     (answer,done)
    }
    assert !(answer is .Err("timeout"))
    assert !(done is .Ok(.Err("timeout")))
-   if mode <= 1 {
+   if mode <= 1 || mode >= 7 {
     assert !(done is .Ok(.Err("protocol")))
     assert !(done is .Ok(.Err("transport")))
     assert !(done is .Ok(.Err("request rejected")))

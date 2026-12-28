@@ -1,0 +1,51 @@
+namespace blood_http
+
+/// Aggregate descriptor capacity is reserved when a grouped pool is created.
+/// A reservation covers connecting, checked-out and idle descriptors together.
+pub struct PoolGroup {
+ priv owner: u64, priv maximum: u64, priv reserved: u64, priv slots: Vec<GroupSlot>,
+}
+priv struct GroupSlot { id: u64, capacity: u64 }
+pub linear struct GroupedPool {
+ priv pool: OriginPool, priv group: u64, priv reservation: u64, priv capacity: u64,
+}
+pub fn PoolGroup.new(maximum: u64) -> PoolGroup fails { Error } {
+ if maximum == 0 || maximum > 65536 { fail Error.Invalid }
+ PoolGroup { owner: std.sync.next_unique_id(), maximum, reserved: 0, slots: [] }
+}
+pub fn GroupedPool.new(mut group: PoolGroup, authority: [u8], capacity: u64, idle: u64, idle_ns: u64)
+ -> GroupedPool needs { Linux, std.Unsafe } fails { Error } {
+ if capacity == 0 || idle > capacity || capacity > group.maximum-group.reserved { fail Error.Busy }
+ let pool = OriginPool.new(authority,idle,idle_ns)?
+ pool.ceiling = capacity
+ pool.limits(capacity,capacity) catch { e => { pool.close(); fail e } }
+ let id = std.sync.next_unique_id()
+ group.slots.push(GroupSlot { id, capacity })
+ group.reserved += capacity
+ GroupedPool { pool, group: group.owner, reservation: id, capacity }
+}
+pub fn GroupedPool.update(mut p: GroupedPool, addresses: [Address], expiry: u64, generation: u64)
+ needs { Linux, std.Unsafe } fails { Error } { p.pool.update(addresses,expiry,generation)? }
+pub fn GroupedPool.exchange(mut p: GroupedPool, request: [u8], mut wire: [u8], mut body: [u8],
+ head: bool, deadline: u64, mut progress: RequestProgress) -> (Head,u64)
+ needs { Linux, std.Unsafe } fails { Error } {
+ p.pool.exchange(request,mut wire,mut body,head,deadline,mut progress)?
+}
+pub fn GroupedPool.close(move p: GroupedPool, mut group: PoolGroup)
+ needs { Linux, std.Unsafe } {
+ let GroupedPool { pool, group: owner, reservation, capacity } = move p
+ let drained = pool.active() == 0
+ pool.close()
+ if !drained { return }
+ if owner != group.owner { return }
+ for i in 0..group.slots.len() {
+  if group.slots[i].id == reservation {
+   let last = group.slots.len()-1
+   if i != last { group.slots[i] = group.slots[last] }
+   let _ = group.slots.try_pop()
+   group.reserved -= capacity
+   return
+  }
+ }
+}
+pub fn PoolGroup.reserved(g: PoolGroup) -> u64 { g.reserved }

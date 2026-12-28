@@ -1,6 +1,6 @@
 Package {
  name: "blood_http_runtime"
- version: "1.2.0"
+ version: "1.3.0"
  ffi: Ffi {}
  deps: [
   Dep { name: "blood_http", source: .Path { path: "../../packages/http" }, allow_ffi: true },

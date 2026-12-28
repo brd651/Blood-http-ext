@@ -1,5 +1,18 @@
 # Blood-http compatibility and validation
 
+## 1.3.0
+
+The native suite checks Host and target syntax, body and tunnel boundaries,
+interim responses, upgrade state, trailers, redirects and saturation of a
+pool on loopback. Run `make adapters` with matching DNS and runtime
+sources. The [optional TLS consumer](../integration/README.md) exercises
+verified requests, refusal and pool retirement against the existing native
+provider. Deployment credential rollover needs separate evidence.
+Run `python3 tests/ht07_peer.py` for the optional Go 1.27.5 peer.
+
+See the [1.3 API snapshot](api-1.3.txt), [migration notes](../CHANGELOG.md)
+and [release checks](release.md).
+
 ## 1.2.0
 
 The runtime monitor checks fast and stalled clients, freezes response
@@ -10,7 +23,7 @@ Use Blood-dns 1.2.0 for the optional DNS adapter. The separate
 with the existing TLS workspace. Run `make tls` with `BLOOD_TLS` set.
 The default qualification target requires only the DNS and runtime siblings.
 
-See [release checks](release.md) and the [current API snapshot](api-1.2.txt).
+See [release checks](release.md) and the [1.2 API snapshot](api-1.2.txt).
 
 ## Historical 1.0.0 baseline
 

@@ -125,10 +125,29 @@ pub fn websocket_response(data: [u8], head: Head, key: [u8]) -> bool fails { Err
  true
 }
 pub fn websocket_response_head(mut out: [u8], accept: [u8]) -> u64 fails { Error } {
- if accept.len() != 28 { fail Error.Invalid }
+ if accept.len() != 28 || accept[27] != 61 { fail Error.Invalid }
+ for i in 0..27 { if un64(accept[i]) >= 64 { fail Error.Invalid } }
+ if (un64(accept[26]) & 3) != 0 { fail Error.Invalid }
  let p = append(mut out,0,b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")?
  p = append(mut out,p,accept)?
  append(mut out,p,b"\r\n\r\n")?
+}
+pub struct WebSocketAccept { pub bytes: [u8;28] }
+pub fn websocket_accept_value(key: [u8]) -> WebSocketAccept fails { Error } {
+ let bytes = [0u8;28]
+ let _ = websocket_accept(key,mut bytes)?
+ WebSocketAccept { bytes }
+}
+pub fn websocket_response_value(mut out: [u8], accept: WebSocketAccept) -> u64 fails { Error } {
+ websocket_response_head(mut out,accept.bytes)?
+}
+/// Generate a fresh mask for every client frame.
+pub fn websocket_client_frame(mut out: [u8], payload: [u8], opcode: u8, fin: bool)
+ -> u64 needs { Linux, std.Unsafe } fails { Error } {
+ let mask = [0u8;4]
+ random(mut mask)?
+ let key = (mask[0].to_u32()<<24) | (mask[1].to_u32()<<16) | (mask[2].to_u32()<<8) | mask[3].to_u32()
+ encode_frame(mut out,payload,opcode,fin,.Some(key))?
 }
 pub fn websocket_request_head(mut out: [u8], target: [u8], host: [u8], key: [u8]) -> u64 fails { Error } {
  if !clean(target) || !clean(host) || !valid_key(key) { fail Error.Invalid }

@@ -1,0 +1,12 @@
+Package {
+ name: "recording_integration", version: "1.3.0"
+ ffi: Ffi {}
+ deps: [
+  Dep { name: "blood_capture", source: .Path { path: "../../../blood-capture/packages/capture" }, allow_ffi: true },
+  Dep { name: "blood_compression", source: .Path { path: "../../../blood-compression/packages/compression" } },
+  Dep { name: "blood_recording_index", source: .Path { path: "../../../blood-compression/adapters/index" } },
+  Dep { name: "blood_recording_io", source: .Path { path: "../../../blood-compression/adapters/recording" }, allow_ffi: true },
+  Dep { name: "blood_storage", source: .Path { path: "../../../blood-storage/packages/storage" }, allow_ffi: true },
+  Dep { name: "blood_crypto", source: .Path { path: "../../../blood-crypto/packages/blood_crypto" }, allow_ffi: true }
+ ]
+}

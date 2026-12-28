@@ -1,0 +1,135 @@
+namespace blood_http_tls
+
+pub enum PoolError { Invalid, Busy, Stale, Closed }
+/// A ticket must be released with its stream or abandoned after a failed
+/// handshake. It remains counted while the handshake or exchange is active.
+pub linear struct SecureTicket {
+ priv owner: u64, priv epoch: u64, priv once: bool,
+}
+pub linear struct SecurePool {
+ priv owner: u64, priv epoch: u64, priv binding: Option<Binding>, priv address_generation: u64,
+ priv active: u64, priv active_limit: u64, priv idle_limit: u64, priv idle: Vec<tls.io.Stream>,
+ priv draining: bool, priv zero_epoch: u64, priv zero_available: bool, priv group: u64,
+}
+priv fn same_policy(a: Binding, b: Binding) -> bool {
+ a.authority != "" && a.authority == b.authority && a.port != 0 && a.port == b.port &&
+ a.dns_generation == b.dns_generation && a.trust_generation == b.trust_generation &&
+ a.identity_generation == b.identity_generation
+}
+pub fn SecurePool.new(active_limit: u64, idle_limit: u64) -> SecurePool fails { PoolError } {
+ if active_limit == 0 || active_limit > 65536 || idle_limit > active_limit { fail PoolError.Invalid }
+ SecurePool { owner: std.sync.next_unique_id(), epoch: 0, binding: .None, address_generation: 0,
+  active: 0, active_limit, idle_limit, idle: [], draining: false, zero_epoch: 0, zero_available: false, group: 0 }
+}
+/// Reserve aggregate connection capacity across independently bound pools.
+pub struct SecureGroup { priv owner: u64, priv maximum: u64, priv reserved: u64 }
+pub fn SecureGroup.new(maximum: u64) -> SecureGroup fails { PoolError } {
+ if maximum == 0 || maximum > 65536 { fail PoolError.Invalid }
+ SecureGroup { owner: std.sync.next_unique_id(), maximum, reserved: 0 }
+}
+pub fn SecurePool.grouped(mut g: SecureGroup, active_limit: u64, idle_limit: u64)
+ -> SecurePool fails { PoolError } {
+ if active_limit > g.maximum-g.reserved { fail PoolError.Busy }
+ let p = SecurePool.new(active_limit,idle_limit)?
+ p.group = g.owner
+ g.reserved += active_limit
+ p
+}
+/// Close only after all tickets have returned.
+pub fn SecurePool.close_grouped(move p: SecurePool, mut g: SecureGroup) needs { std.sys.Net } {
+ let owner = p.group
+ let capacity = p.active_limit
+ let drained = p.active == 0
+ p.close()
+ if owner == g.owner && drained && capacity <= g.reserved { g.reserved -= capacity }
+}
+priv fn clear_idle(mut p: SecurePool) needs { std.sys.Net } {
+ loop {
+  match p.idle.try_pop() {
+   .Some(stream) => { stream.close() },
+   .None => break,
+  }
+ }
+}
+/// Rotate the address generation independently of resolver configuration.
+pub fn SecurePool.bind(mut p: SecurePool, binding: Binding, address_generation: u64)
+ needs { std.sys.Net } fails { PoolError } {
+ if p.draining { fail PoolError.Closed }
+ if binding.authority == "" || binding.port == 0 { fail PoolError.Invalid }
+ let unchanged = false
+ if p.binding is .Some(old) {
+  unchanged = same_policy(old,binding) && old.expires_at_ns == binding.expires_at_ns &&
+   p.address_generation == address_generation
+ }
+ if !unchanged {
+  clear_idle(mut p)
+  p.epoch = std.sync.next_unique_id()
+  p.zero_available = false
+ }
+ p.binding = .Some(binding.clone())
+ p.address_generation = address_generation
+}
+/// Explicit zero-TTL DNS result. A binding epoch grants at most one admission.
+pub fn SecurePool.bind_zero(mut p: SecurePool, binding: Binding, address_generation: u64,
+ ttl_seconds: u32, now_ns: u64) needs { std.sys.Net } fails { PoolError } {
+ if ttl_seconds != 0 || binding.expires_at_ns > now_ns { fail PoolError.Invalid }
+ p.bind(binding,address_generation)?
+ if p.zero_epoch != p.epoch {
+  p.zero_epoch = p.epoch
+  p.zero_available = true
+ }
+}
+/// Caller creates a verified handshake on None. Zero-TTL answers may be
+/// admitted explicitly once per lookup with once=true and never enter idle.
+pub fn SecurePool.acquire(mut p: SecurePool, binding: Binding, address_generation: u64,
+ now_ns: u64, once: bool) -> (SecureTicket,Option<tls.io.Stream>) fails { PoolError } {
+ if p.draining { fail PoolError.Closed }
+ if p.active >= p.active_limit { fail PoolError.Busy }
+ let current = false
+ if p.binding is .Some(bound) {
+  current = same_policy(bound,binding) && bound.expires_at_ns == binding.expires_at_ns &&
+   p.address_generation == address_generation && (once || now_ns < bound.expires_at_ns)
+ }
+ if !current { fail PoolError.Stale }
+ if once {
+  if !p.zero_available { fail PoolError.Stale }
+  p.zero_available = false
+ }
+ p.active += 1
+ let ticket = SecureTicket { owner: p.owner, epoch: p.epoch, once }
+ if once { return (move ticket,.None) }
+ loop {
+  match p.idle.try_pop() {
+   .Some(stream) => return (move ticket,.Some(move stream)),
+   .None => return (move ticket,.None),
+  }
+ }
+ (move ticket,.None)
+}
+pub fn SecurePool.abandon(mut p: SecurePool, move ticket: SecureTicket) {
+ let SecureTicket { owner, .. } = move ticket
+ if owner == p.owner && p.active > 0 { p.active -= 1 }
+}
+/// The stream is consumed even if policy changed during the exchange.
+pub fn SecurePool.release(mut p: SecurePool, move ticket: SecureTicket, move stream: tls.io.Stream,
+ reusable: bool, now_ns: u64) needs { std.sys.Net } {
+ let SecureTicket { owner, epoch, once } = move ticket
+ if owner != p.owner { stream.close(); return }
+ if p.active > 0 { p.active -= 1 }
+ let valid = false
+ if p.binding is .Some(b) { valid = now_ns < b.expires_at_ns }
+ if !reusable || once || p.draining || epoch != p.epoch || !valid || p.idle.len() >= p.idle_limit {
+  stream.close()
+  return
+ }
+ p.idle.push(move stream)
+}
+pub fn SecurePool.drain(mut p: SecurePool) needs { std.sys.Net } {
+ p.draining = true
+ clear_idle(mut p)
+}
+pub fn SecurePool.active(p: SecurePool) -> u64 { p.active }
+pub fn SecurePool.close(move p: SecurePool) needs { std.sys.Net } {
+ let SecurePool { idle, .. } = move p
+ for stream in move idle { stream.close() }
+}

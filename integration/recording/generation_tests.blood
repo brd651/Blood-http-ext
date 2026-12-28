@@ -1,0 +1,95 @@
+namespace recording_integration
+
+// Two capture sources, one immutable data file and an atomically published
+// checkpoint containing its sidecar, generation and public fixture MAC.
+test "indexed capture metadata and integrity survive backup and no-replace restore" {
+ provide { blood_storage.Native, blood_recording_io.Native, std.Unsafe } {
+  let dir = blood_storage.Native.open(257,-100,c".",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = blood_storage.Native.close(3,dir) }
+  let body = [0u8;256]
+  let values = [7u8;64]
+  let header = blood_capture.SourceMeta {
+   packet: blood_capture.PacketMeta { captured: 64, original: 100, link: 1, interface_id: .None,
+    time: blood_capture.PacketTime { ticks: 3100001, ticks_per_second: 1000000, origin: .File } },
+   raw_link: 0x24000001, fcs_bytes: .Some(4), offset_seconds: 0 }
+  let a = blood_capture.segment_encode(header,values,mut body)?
+  let other = blood_capture.SourceMeta {
+   packet: blood_capture.PacketMeta { captured: 32, original: 32, link: 1, interface_id: .Some(3),
+    time: blood_capture.PacketTime { ticks: 1536, ticks_per_second: 1024, origin: .File } },
+   raw_link: 1, fcs_bytes: .None, offset_seconds: -3 }
+  let b = blood_capture.segment_encode(other,values[0..32],mut body[a..256])?
+  let key = b"public-integrity-fixture"
+  let tag = [0u8;32]
+  blood_crypto.hmac(.Sha256,key,body[0..a+b],mut tag)?
+  let packed = [0u8;512]
+  let first = blood_compression.Encoder.new()
+  let x = first.step(body[0..a],mut packed,true)?
+  let second = blood_compression.Encoder.new()
+  let y = second.step(body[a..a+b],mut packed[x.produced..512],true)?
+  assert x.status is .Done && y.status is .Done
+  let total = x.produced+y.produced
+  let index = blood_recording_index.Index.new(42)
+  assert index.append(x.produced,a) && index.append(y.produced,b)
+  let sidecar = [0u8;128]
+  let length = index.encode(mut sidecar)?
+  let fd = blood_storage.Native.open(257,dir.to_i64(),c"records-42.lz4",0x800c2,384).to_i32()
+  assert fd >= 0
+  defer {
+   let _ = blood_storage.Native.close(3,fd)
+   let _ = try blood_storage.remove(c"records-42.lz4")
+  }
+  assert blood_storage.Native.write(18,fd,packed[0..total],total,0) == total.to_i64()
+  assert blood_storage.Native.sync(74,fd) == 0 && blood_storage.Native.sync(74,dir) == 0
+
+  let backup = c"generation-42.backup"
+  let active = c"generation-42.index"
+  {
+   let db = blood_storage.create_at(dir,c"draft-42.index")?
+   defer { let _ = try blood_storage.remove(c"draft-42.index") }
+   defer { let _ = try blood_storage.close(move db) }
+   let tx = blood_storage.Batch.new()
+   assert tx.put(b"sidecar",sidecar[0..length]) && tx.put(b"tag",tag)
+   assert tx.put(b"generation",[42u8;1])
+   blood_storage.commit(mut db,tx)?
+   blood_storage.publish_backup(db,c"prepare.bst",backup,dir)?
+  }
+  defer { let _ = try blood_storage.remove(backup) }
+  let report = blood_storage.replay_check(backup)?
+  assert report.status is .Complete && report.live_keys == 3
+  blood_storage.restore_publish(dir,backup,c"restore.bst",active)?
+  defer { let _ = try blood_storage.remove(active) }
+  assert (try blood_storage.restore_publish(dir,backup,c"stale.bst",active)).is_err()
+  let bytes = [0u8;128]
+  let expected = [0u8;32]
+  let generation = [0u8;1]
+  {
+   let db = blood_storage.open_readonly(active)?
+   defer { let _ = try blood_storage.close(move db) }
+   assert blood_storage.get(db,b"generation",mut generation)? is .Some(1)
+   assert blood_storage.get(db,b"tag",mut expected)? is .Some(32)
+   let .Some(n) = blood_storage.get(db,b"sidecar",mut bytes)? else { assert false; return }
+   assert n == length
+  }
+  let gen = generation[0].to_u64()
+  let table = blood_recording_index.Index.decode(bytes[0..length],gen,total)?
+  let buffer = [0u8;256]
+  let staging = [0u8;256]
+  // Read out of order, requiring both the actual extent and the selected identity.
+  assert (try blood_recording_io.seek_at(fd,total,table,gen+1,0,mut buffer,mut staging,256,256)).is_err()
+  assert (try blood_recording_io.seek_at(fd,total-1,table,gen,a,mut buffer,mut staging,256,256)).is_err()
+  assert blood_recording_io.seek_at(fd,total,table,gen,a+b-1,mut buffer,mut staging[a..256],256,b)? == b
+  assert blood_recording_io.seek_at(fd,total,table,gen,0,mut buffer,mut staging[0..a],256,a)? == a
+  assert blood_crypto.verify_mac(.Sha256,key,staging[0..a+b],expected)
+  assert std.bytes.eq(body[0..a+b],staging[0..a+b])
+  let left = blood_capture.segment_decode(staging[0..a])?
+  let right = blood_capture.segment_decode(staging[a..a+b])?
+  assert left.consumed == a && left.source.fcs_bytes is .Some(4)
+  assert left.source.packet.truncated() && left.source.raw_link == 0x24000001
+  assert right.consumed == b && right.source.packet.interface_id is .Some(3)
+  let .Some(t) = right.source.absolute_time() else { assert false; return }
+  assert t.seconds == -2 && t.fraction == 512 && t.units == 1024
+  staging[80] ^= 1
+  assert !blood_crypto.verify_mac(.Sha256,key,staging[0..a+b],expected)
+ }
+}

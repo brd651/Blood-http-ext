@@ -1,0 +1,12 @@
+namespace blood_http
+
+@derive(Copy)
+pub enum ResponseBody { Informational, Upgrade, Tunnel, Empty, Payload }
+pub fn response_body(status: u64, head: bool, connect: bool) -> ResponseBody fails { Error } {
+ if status < 100 || status > 599 { fail Error.Invalid }
+ if status == 101 { return .Upgrade }
+ if status < 200 { return .Informational }
+ if connect && status < 300 { return .Tunnel }
+ if head || status == 204 || status == 205 || status == 304 { return .Empty }
+ .Payload
+}

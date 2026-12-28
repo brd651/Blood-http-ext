@@ -7,6 +7,7 @@ priv struct Session {
  input: [u8;4096], start: u64, end: u64, head: [u8;1024],
  output: [u8;256], size: u64, sent: u64, body_sent: u64, status: u64,
  payload: Vec<u8>,
+ inform_size: u64, inform_sent: u64,
 }
 pub struct Monitor {
  priv sessions: Vec<Session>, priv maximum: u64, priv stopping: bool,
@@ -51,12 +52,36 @@ priv fn advance(mut s: Session, mut poller: brt_events.Poller, payload: [u8], no
   match try s.stream.finish_head(s.head) {
    .Ok(head) => {
     let method = blood_http.view(s.head,head.first)?
-    let path = blood_http.view(s.head,head.second)?
+    let path = blood_http.request_path(s.head,head)?
     s.status = if !std.bytes.eq(method,b"GET") { 405 } else if !std.bytes.eq(path,b"/metrics") { 404 } else { 200 }
+    match blood_http.expectation(s.head,head)? {
+     .Unsupported => {
+      s.status = 417
+      s.size = s.stream.refuse(mut s.output,417,b"Expectation Failed")?
+     },
+     .Continue => {
+      if s.stream.phase() is .Body && s.start == s.end {
+       s.inform_size = s.stream.inform(mut s.output,100,b"Continue")?
+      }
+     },
+     .None => (),
+    }
    },
    .Err(.Incomplete) => (),
    .Err(e) => { fail e },
   }
+ }
+ if s.inform_sent < s.inform_size {
+  if blood_http.try_write_fd(s.fd,s.output[s.inform_sent..s.inform_size])? is .Some(n) {
+   s.inform_sent += n
+   s.stream.progress(now)?
+  }
+  if s.inform_sent < s.inform_size {
+   s.attachment.interest(mut poller,false,true) catch { _ => { fail blood_http.Error.Closed } }
+   return true
+  }
+  s.inform_size = 0
+  s.inform_sent = 0
  }
  if s.stream.phase() is .Body && s.start < s.end {
   let discard = [0u8;1024]
@@ -142,7 +167,8 @@ pub fn Monitor.tick(mut m: Monitor, listener: blood_http.Socket,
   } }
   let fd = blood_http.into_fd(move socket)
   let session = Session { fd, attachment: a, stream, input: [0u8;4096], start: 0, end: 0,
-   head: [0u8;1024], output: [0u8;256], size: 0, sent: 0, body_sent: 0, status: 0, payload: [] }
+   head: [0u8;1024], output: [0u8;256], size: 0, sent: 0, body_sent: 0, status: 0, payload: [],
+   inform_size: 0, inform_sent: 0 }
   let slot = m.sessions.len()
   for i in 0..m.sessions.len() { if m.sessions[i].fd < 0 { slot = i; break } }
   if slot == m.sessions.len() { m.sessions.push(session) } else { m.sessions[slot] = session }

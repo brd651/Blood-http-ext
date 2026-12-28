@@ -90,8 +90,10 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM)
                        BLOOD_NO_VERDICT_CACHE="1", BLOOD_TOOLCHAIN="0.0.25")
             subprocess.run([env.get("BLOOD", "blood"), "test", "blood_integration",
                             "--engine", "native", *flags], cwd=folder, env=env, check=True, timeout=420)
+            subprocess.run([env.get("BLOOD", "blood"), "test", "blood_http_tls",
+                            "--engine", "native", *flags], cwd=folder, env=env, check=True, timeout=420)
             assert not errors, errors
-            assert queries[before:].count(1) >= 7 and queries[before:].count(28) >= 7, queries
+            assert queries[before:].count(1) >= 12 and queries[before:].count(28) >= 12, queries
     finally:
         stop.set()
         worker.join()

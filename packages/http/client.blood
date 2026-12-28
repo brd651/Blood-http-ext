@@ -7,9 +7,10 @@ pub struct ResponseMode { pub interim: bool, pub tunnel: bool, pub no_body: bool
 pub fn response_mode(wire: [u8], head: Head, is_head: bool, is_connect: bool)
  -> ResponseMode fails { Error } {
  let status = decimal(view(wire,head.second)?)?
- let interim = status >= 100 && status < 200 && status != 101
- let tunnel = status == 101 || (is_connect && status >= 200 && status < 300)
- ResponseMode { interim, tunnel, no_body: is_head || tunnel || interim || status == 204 || status == 304 }
+ let policy = response_body(status,is_head,is_connect)?
+ let interim = policy is .Informational
+ let tunnel = policy is .Upgrade || policy is .Tunnel
+ ResponseMode { interim, tunnel, no_body: !(policy is .Payload) }
 }
 
 /// Read through informational responses, retaining all bytes following the

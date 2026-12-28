@@ -1,6 +1,6 @@
 namespace blood_http
 
-pub enum Error { Incomplete, Invalid, TooLarge, NoSpace, Protocol, Timeout, Closed, Os { code: i32 } }
+pub enum Error { Incomplete, Invalid, TooLarge, NoSpace, Protocol, Timeout, Closed, Busy, Cancelled, Os { code: i32 } }
 
 @derive(Copy)
 pub struct Span { pub start: u64, pub len: u64 }
@@ -103,6 +103,7 @@ priv fn parse_head_limit(data: [u8], response: bool, request_limit: u64) -> Head
   if status < 100 || status > 599 { fail Error.Invalid }
  } else {
   if !std.bytes.eq(view(data,third)?,b"HTTP/1.1") { fail Error.Invalid }
+  let _ = target_authority(view(data,first)?,view(data,second)?)?
   for i in b..c { if data[i] == 35 || data[i] == 92 { fail Error.Invalid } }
  }
  let pos = line+2
@@ -121,7 +122,7 @@ priv fn parse_head_limit(data: [u8], response: bool, request_limit: u64) -> Head
   let val = view(data,value)?
   if eq_ci(key,b"host") {
    if host || val.len() == 0 { fail Error.Protocol }
-   for i in 0..val.len() { if val[i] <= 32 || val[i] >= 127 { fail Error.Protocol } }
+   if !valid_authority(val,false) { fail Error.Protocol }
    host = true
   }
   if eq_ci(key,b"content-length") {
@@ -136,7 +137,9 @@ priv fn parse_head_limit(data: [u8], response: bool, request_limit: u64) -> Head
  }
  if !response && !host { fail Error.Protocol }
  if chunked && length.is_some() { fail Error.Protocol }
- let framing = if response && (status < 200 || status == 204 || status == 304) { Framing.Empty }
+ if response && (status < 200 || status == 204) && (chunked || length.is_some()) { fail Error.Protocol }
+ if response && status == 205 && (chunked || (length is .Some(n) && n != 0)) { fail Error.Protocol }
+ let framing = if response && (status < 200 || status == 204 || status == 205 || status == 304) { Framing.Empty }
  else if chunked { Framing.Chunked }
  else if length is .Some(n) {
   if !response && n > request_limit { fail Error.TooLarge }

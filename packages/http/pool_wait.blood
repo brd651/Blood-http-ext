@@ -1,0 +1,59 @@
+namespace blood_http
+
+/// Optional bounded FIFO admission. The event-loop owner polls the first
+/// waiter on release, cancellation or its deadline.
+@derive(Copy, std.Eq)
+pub struct WaitTicket { priv owner: u64, priv id: u64 }
+priv struct WaitSlot { ticket: WaitTicket, deadline: u64 }
+pub struct PoolWaitQueue { priv owner: u64, priv maximum: u64, priv slots: Vec<WaitSlot> }
+pub fn PoolWaitQueue.new(maximum: u64) -> PoolWaitQueue fails { Error } {
+ if maximum > 65536 { fail Error.Invalid }
+ PoolWaitQueue { owner: std.sync.next_unique_id(), maximum, slots: [] }
+}
+pub fn PoolWaitQueue.enqueue(mut q: PoolWaitQueue, deadline: u64, now: u64)
+ -> WaitTicket fails { Error } {
+ if std.tasks.scope_cancelled() { fail Error.Cancelled }
+ if now >= deadline { fail Error.Timeout }
+ if q.slots.len() >= q.maximum { fail Error.Busy }
+ let ticket = WaitTicket { owner: q.owner, id: std.sync.next_unique_id() }
+ q.slots.push(WaitSlot { ticket, deadline })
+ ticket
+}
+pub fn PoolWaitQueue.cancel(mut q: PoolWaitQueue, ticket: WaitTicket) -> bool {
+ if ticket.owner != q.owner { return false }
+ for i in 0..q.slots.len() {
+  if q.slots[i].ticket == ticket {
+   let last = q.slots.len()-1
+   for j in i..last { q.slots[j] = q.slots[j+1] }
+   let _ = q.slots.try_pop()
+   return true
+  }
+ }
+ false
+}
+/// None means still queued. On timeout, cancellation or terminal error the
+/// ticket is removed. A successful checkout transfers socket ownership.
+pub fn PoolWaitQueue.poll(mut q: PoolWaitQueue, mut pool: OriginPool, ticket: WaitTicket, now: u64)
+ -> Option<Checkout> needs { Linux, std.Unsafe } fails { Error } {
+ if ticket.owner != q.owner { fail Error.Invalid }
+ let found = false
+ let deadline = 0u64
+ for slot in q.slots {
+  if slot.ticket == ticket { found = true; deadline = slot.deadline; break }
+ }
+ if !found { fail Error.Closed }
+ if std.tasks.scope_cancelled() {
+  let _ = q.cancel(ticket)
+  fail Error.Cancelled
+ }
+ if now >= deadline {
+  let _ = q.cancel(ticket)
+  fail Error.Timeout
+ }
+ if q.slots[0].ticket != ticket { return .None }
+ match try pool.acquire(deadline) {
+  .Ok(c) => { let _ = q.cancel(ticket); .Some(move c) },
+  .Err(.Busy) => .None,
+  .Err(e) => { let _ = q.cancel(ticket); fail e },
+ }
+}

@@ -1,0 +1,58 @@
+namespace blood_http_tls
+
+test "secure pool rejects stale and repeated zero ttl admission" {
+ provide { std.sys.Net.Live } {
+  let p = SecurePool.new(1,1)?
+  defer p.close()
+  let binding = Binding { authority: "archive.test", port: 443, dns_generation: 1,
+   expires_at_ns: 10, trust_generation: 1, identity_generation: 1 }
+  p.bind_zero(binding,1,0,10)?
+  let (ticket,stream) = p.acquire(binding,1,10,true)?
+  match move stream { .Some(s) => { s.close(); assert false }, .None => (), }
+  match try p.acquire(binding,1,10,true) {
+   .Ok((other,s)) => {
+    match move s { .Some(extra) => extra.close(), .None => (), }
+    p.abandon(move other)
+    assert false
+   },
+   .Err(_) => (),
+  }
+  p.abandon(move ticket)
+  p.bind_zero(binding,1,0,10)?
+  match try p.acquire(binding,1,10,true) {
+   .Ok((other,s)) => {
+    match move s { .Some(extra) => extra.close(), .None => (), }
+    p.abandon(move other)
+    assert false
+   },
+   .Err(_) => (),
+  }
+  assert (try p.bind_zero(binding,1,30,10)).is_err()
+ }
+}
+test "secure pool capacity and policy rotation retain active accounting" {
+ provide { std.sys.Net.Live } {
+  let p = SecurePool.new(1,1)?
+  defer p.close()
+  let a = Binding { authority: "archive.test", port: 443, dns_generation: 1,
+   expires_at_ns: 100, trust_generation: 1, identity_generation: 1 }
+  let b = Binding { authority: "archive.test", port: 443, dns_generation: 2,
+   expires_at_ns: 100, trust_generation: 2, identity_generation: 2 }
+  p.bind(a,1)?
+  let (ticket,stream) = p.acquire(a,1,1,false)?
+  match move stream { .Some(s) => { s.close(); assert false }, .None => (), }
+  assert (try p.bind(b,2)).is_ok()
+  match try p.acquire(b,2,2,false) {
+   .Ok((other,s)) => {
+    match move s { .Some(extra) => extra.close(), .None => (), }
+    p.abandon(move other)
+    assert false
+   },
+   .Err(.Busy) => (),
+   .Err(_) => { assert false },
+  }
+  p.abandon(move ticket)
+  assert p.active() == 0
+  p.drain()
+ }
+}

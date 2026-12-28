@@ -1,0 +1,131 @@
+namespace blood_http
+
+test "request authority and target forms are checked before routing" {
+ assert (try parse_head(b"GET / HTTP/1.1\r\nHost: bad/name\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET nowhere HTTP/1.1\r\nHost: ref.test\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET * HTTP/1.1\r\nHost: a\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",false)).is_ok()
+ assert (try parse_head(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",false)).is_ok()
+ assert (try parse_head(b"CONNECT example.test HTTP/1.1\r\nHost: example.test\r\n\r\n",false)).is_err()
+ assert valid_authority(b"[2001:db8::1]:8080",false)
+ assert valid_authority(b"[::ffff:127.0.0.1]",false)
+ assert !valid_authority(b"[1::2::3]",false)
+ assert !valid_authority(b"[::1]:65536",false)
+ let wire = b"GET http://real.test/a?q=1 HTTP/1.1\r\nHost: other.test\r\n\r\nNEXT"
+ let h = parse_head(wire,false)?
+ assert std.bytes.eq(request_authority(wire,h)?,b"real.test")
+ assert std.bytes.eq(wire[h.end..wire.len()],b"NEXT")
+ let out = [0u8;256]
+ assert (try request_head(mut out,b"GET",b"nowhere",b"ref.test",0)).is_err()
+ assert (try request_head(mut out,b"GET",b"/",b"bad/name",0)).is_err()
+}
+test "response status policy rejects prohibited bodies and separates handoff" {
+ let out = [0u8;128]
+ assert (try response_head(mut out,205,b"Reset Content",1)).is_err()
+ let n = response_head(mut out,205,b"Reset Content",0)?
+ assert std.bytes.eq(out[0..n],b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n")
+ assert (try parse_head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n",true)).is_err()
+ assert (try parse_head(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",true)).is_err()
+ assert response_body(200,true,false)? is .Empty
+ assert response_body(304,false,false)? is .Empty
+ assert response_body(200,false,true)? is .Tunnel
+ assert response_body(101,false,false)? is .Upgrade
+ assert response_body(103,false,false)? is .Informational
+}
+test "interim responses do not finish and expectations can be refused" {
+ let limits = StreamLimits { header_bytes: 256, body_bytes: 4, pending_bytes: 4,
+  request_ns: 100, idle_ns: 100 }
+ let s = ServerStream.new(limits,0)?
+ let head = [0u8;256]
+ let _ = s.feed_head(b"POST / HTTP/1.1\r\nHost: local\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",mut head)?
+ let h = s.finish_head(head)?
+ assert expectation(head,h)? is .Continue
+ let out = [0u8;128]
+ let _ = s.inform(mut out,100,b"Continue")?
+ let _ = s.inform(mut out,103,b"Early Hints")?
+ assert (try s.finish(1)).is_err()
+ let _ = s.refuse(mut out,417,b"Expectation Failed")?
+ assert !s.finish(2)?
+}
+test "websocket accept and upgrade lifetime are bounded" {
+ let out = [0u8;128]
+ assert (try websocket_response_head(mut out,[33u8;28])).is_err()
+ let accept = websocket_accept_value(b"dGhlIHNhbXBsZSBub25jZQ==")?
+ assert std.bytes.eq(accept.bytes,b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+ let r = UpgradeRegistry.new(1)?
+ let t = r.admit()?
+ assert (try r.admit()).is_err()
+ r.drain(50)
+ assert r.close_at(t) is .Some(50)
+ assert (try r.admit()).is_err()
+ assert r.remove(t) && !r.remove(t)
+}
+test "bounded redirects and wait queue cancellation" {
+ let policy = RedirectPolicy.new(1,true,100)?
+ let decision = policy.decide(302,b"GET",b"one.test",b"two.test",true,1)?
+ assert decision.follow && decision.strip_credentials
+ assert !policy.decide(302,b"GET",b"two.test",b"one.test",true,2)?.follow
+ let queue = PoolWaitQueue.new(1)?
+ let t = queue.enqueue(50,0)?
+ assert (try queue.enqueue(50,0)).is_err()
+ assert queue.cancel(t) && !queue.cancel(t)
+}
+test "validated trailers remain available after incremental completion" {
+ let r = BodyReader.new(.Chunked,10)
+ let out = [0u8;10]
+ assert (try r.trailers()).is_err()
+ let _ = r.feed(b"1\r\nx\r\n0\r\nX-Check: yes\r\n\r\n",mut out,true)?
+ assert std.bytes.eq(r.trailers()?,b"X-Check: yes\r\n")
+ let bad = BodyReader.new(.Chunked,10)
+ assert (try bad.feed(b"0\r\nContent-Length: 0\r\n\r\n",mut out,true)).is_err()
+}
+test "every header and chunk boundary preserves pipelined bytes" {
+ let wire = b"POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nNEXT"
+ for split in 0..wire.len() {
+  let storage = [0u8;256]
+  let head = HeadReader.new()
+  let n = head.feed(wire[0..split],mut storage)?
+  let m = head.feed(wire[split..wire.len()],mut storage)?
+  let h = head.finish(storage,false)?
+  assert n+m == h.end
+  let body = BodyReader.new(h.framing,2)
+  let out = [0u8;2]
+  let pos = h.end
+  let written = 0u64
+  while !body.done() {
+   let (used,count) = body.feed(wire[pos..pos+1],mut out[written..2],false)?
+   assert used == 1
+   pos += used
+   written += count
+  }
+  assert written == 2 && std.bytes.eq(out,b"hi")
+  assert std.bytes.eq(wire[pos..wire.len()],b"NEXT")
+ }
+}
+test "fragmented text permits interleaved ping and close" {
+ let state = WsState.new()
+ let start = Frame { fin: false, opcode: 1, len: 1, consumed: 0 }
+ let ping = Frame { fin: true, opcode: 9, len: 1, consumed: 0 }
+ let end = Frame { fin: true, opcode: 0, len: 2, consumed: 0 }
+ let close = Frame { fin: true, opcode: 8, len: 0, consumed: 0 }
+ state.consume(start,[0xe2u8])?
+ state.consume(ping,b"x")?
+ state.consume(end,[0x82u8,0xac])?
+ state.consume(close,[])?
+ assert (try state.consume(ping,b"x")).is_err()
+}
+test "group capacity is reserved and released" {
+ provide { Linux, std.Unsafe } {
+  let group = PoolGroup.new(2)?
+  let p = GroupedPool.new(mut group,b"local",2,1,100)?
+  match try GroupedPool.new(mut group,b"other",1,1,100) {
+   .Ok(other) => { GroupedPool.close(move other,mut group); assert false },
+   .Err(.Busy) => (),
+   .Err(_) => { assert false },
+  }
+  assert group.reserved() == 2
+  GroupedPool.close(move p,mut group)
+  assert group.reserved() == 0
+ }
+}

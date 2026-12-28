@@ -34,6 +34,8 @@ pub fn request_head(mut out: [u8], method: [u8], target: [u8], host: [u8], lengt
 pub fn stream_request_head(mut out: [u8], method: [u8], target: [u8], host: [u8], length: u64) -> u64 fails { Error } {
  if !clean(method) || !clean(target) || !clean(host) { fail Error.Invalid }
  for i in 0..method.len() { if !token(method[i]) { fail Error.Invalid } }
+ if !valid_authority(host,false) { fail Error.Invalid }
+ let _ = target_authority(method,target)?
  for i in 0..target.len() { if target[i] == 35 || target[i] == 92 { fail Error.Invalid } }
  let p = append(mut out,0,method)?
  p = append(mut out,p,b" ")?
@@ -51,7 +53,7 @@ pub fn response_head(mut out: [u8], status: u64, reason: [u8], length: u64) -> u
 /// Encode the head only for a separately streamed payload.
 pub fn stream_response_head(mut out: [u8], status: u64, reason: [u8], length: u64) -> u64 fails { Error } {
  if status < 100 || status > 599 { fail Error.Invalid }
- if (status < 200 || status == 204 || status == 304) && length != 0 { fail Error.Invalid }
+ if (status < 200 || status == 204 || status == 205 || status == 304) && length != 0 { fail Error.Invalid }
  for i in 0..reason.len() { if reason[i] < 32 || reason[i] > 126 { fail Error.Invalid } }
  let p = append(mut out,0,b"HTTP/1.1 ")?
  p = number(mut out,p,status,10)?
