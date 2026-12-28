@@ -1,0 +1,173 @@
+namespace blood_http
+
+pub enum Error { Incomplete, Invalid, TooLarge, NoSpace, Protocol, Timeout, Closed, Os { code: i32 } }
+
+@derive(Copy)
+pub struct Span { pub start: u64, pub len: u64 }
+@derive(Copy)
+pub enum Framing { Empty, Fixed { len: u64 }, Chunked, UntilClose }
+@derive(Copy)
+pub struct Head {
+ pub first: Span, pub second: Span, pub third: Span,
+ pub headers_start: u64, pub end: u64, pub framing: Framing,
+}
+pub const MAX_HEAD: u64 = 32768
+pub const MAX_HEADERS: u64 = 100
+pub const MAX_BODY: u64 = 1048576
+
+priv fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+priv fn eq_ci(a: [u8], b: [u8]) -> bool {
+ if a.len() != b.len() { return false }
+ for i in 0..a.len() { if lower(a[i]) != lower(b[i]) { return false } }
+ true
+}
+priv fn token(c: u8) -> bool {
+ (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+ c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 ||
+ c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+priv fn line_end(data: [u8], start: u64) -> u64 fails { Error } {
+ let i = start
+ while i < data.len() && i < MAX_HEAD {
+  if data[i] == 10 { fail Error.Invalid }
+  if data[i] == 13 {
+   if i+1 >= data.len() { fail Error.Incomplete }
+   if data[i+1] != 10 { fail Error.Invalid }
+   return i
+  }
+  i += 1
+ }
+ if i >= MAX_HEAD { fail Error.TooLarge }
+ fail Error.Incomplete
+}
+priv fn header_parts(data: [u8], start: u64, end: u64) -> (Span,Span) fails { Error } {
+ let i = start
+ while i < end && token(data[i]) { i += 1 }
+ if i == start || i == end || data[i] != 58 { fail Error.Invalid }
+ let name = Span { start, len: i-start }
+ i += 1
+ while i < end && (data[i] == 32 || data[i] == 9) { i += 1 }
+ let value = i
+ while i < end {
+  if (data[i] < 32 && data[i] != 9) || data[i] == 127 { fail Error.Invalid }
+  i += 1
+ }
+ let last = end
+ while last > value && (data[last-1] == 32 || data[last-1] == 9) { last -= 1 }
+ (name,Span { start: value, len: last-value })
+}
+pub fn view(data: [u8], span: Span) -> [u8] from { data } fails { Error } {
+ if span.start > data.len() || span.len > data.len()-span.start { fail Error.Invalid }
+ data[span.start..span.start+span.len]
+}
+priv fn decimal(data: [u8]) -> u64 fails { Error } {
+ if data.len() == 0 { fail Error.Invalid }
+ let n = 0u64
+ for i in 0..data.len() {
+  if data[i] < 48 || data[i] > 57 { fail Error.Invalid }
+  let digit = (data[i]-48).to_u64()
+  if n > (std.u64.MAX-digit)/10 { fail Error.TooLarge }
+  n = n*10+digit
+ }
+ n
+}
+/// Parse one complete header section. Bytes after end belong to the body or next message.
+pub fn parse_head(data: [u8], response: bool) -> Head fails { Error } {
+ let line = line_end(data,0)?
+ let a = 0u64
+ while a < line && data[a] != 32 {
+  if !token(data[a]) && !(response && data[a] == 47) { fail Error.Invalid }
+  a += 1
+ }
+ if a == 0 || a == line { fail Error.Invalid }
+ let b = a+1
+ let c = b
+ while c < line && data[c] != 32 {
+  if data[c] < 33 || data[c] > 126 { fail Error.Invalid }
+  c += 1
+ }
+ if c == b || c == line { fail Error.Invalid }
+ let d = c+1
+ if d > line { fail Error.Invalid }
+ for i in d..line { if data[i] < 32 || data[i] > 126 { fail Error.Invalid } }
+ let first = Span { start: 0, len: a }
+ let second = Span { start: b, len: c-b }
+ let third = Span { start: d, len: line-d }
+ let status = 0u64
+ if response {
+  if !std.bytes.eq(view(data,first)?,b"HTTP/1.1") || second.len != 3 { fail Error.Invalid }
+  status = decimal(view(data,second)?)?
+  if status < 100 || status > 599 { fail Error.Invalid }
+ } else {
+  if !std.bytes.eq(view(data,third)?,b"HTTP/1.1") { fail Error.Invalid }
+  for i in b..c { if data[i] == 35 || data[i] == 92 { fail Error.Invalid } }
+ }
+ let pos = line+2
+ let headers_start = pos
+ let count = 0u64
+ let length: Option<u64> = .None
+ let chunked = false
+ let host = false
+ loop {
+  let end = line_end(data,pos)?
+  if end == pos { pos += 2; break }
+  count += 1
+  if count > MAX_HEADERS { fail Error.TooLarge }
+  let (name,value) = header_parts(data,pos,end)?
+  let key = view(data,name)?
+  let val = view(data,value)?
+  if eq_ci(key,b"host") {
+   if host || val.len() == 0 { fail Error.Protocol }
+   for i in 0..val.len() { if val[i] <= 32 || val[i] >= 127 { fail Error.Protocol } }
+   host = true
+  }
+  if eq_ci(key,b"content-length") {
+   if length.is_some() { fail Error.Protocol }
+   length = .Some(decimal(val)?)
+  }
+  if eq_ci(key,b"transfer-encoding") {
+   if chunked || !eq_ci(val,b"chunked") { fail Error.Protocol }
+   chunked = true
+  }
+  pos = end+2
+ }
+ if !response && !host { fail Error.Protocol }
+ if chunked && length.is_some() { fail Error.Protocol }
+ let framing = if response && (status < 200 || status == 204 || status == 304) { Framing.Empty }
+ else if chunked { Framing.Chunked }
+ else if length is .Some(n) {
+  if !response && n > MAX_BODY { fail Error.TooLarge }
+  Framing.Fixed { len: n }
+ } else if response { Framing.UntilClose } else { Framing.Empty }
+ Head { first, second, third, headers_start, end: pos, framing }
+}
+/// Return a single header value. Duplicate names are rejected for this lookup.
+pub fn header(data: [u8], head: Head, key: [u8]) -> Option<Span> fails { Error } {
+ if head.end > data.len() || head.headers_start > head.end { fail Error.Invalid }
+ let found: Option<Span> = .None
+ let pos = head.headers_start
+ while pos < head.end {
+  let end = line_end(data,pos)?
+  if end == pos { break }
+  let (name,value) = header_parts(data,pos,end)?
+  if eq_ci(view(data,name)?,key) {
+   if found.is_some() { fail Error.Protocol }
+   found = .Some(value)
+  }
+  pos = end+2
+ }
+ found
+}
+pub fn has_token(value: [u8], wanted: [u8]) -> bool {
+ let pos = 0u64
+ while pos < value.len() {
+  while pos < value.len() && (value[pos] == 32 || value[pos] == 9 || value[pos] == 44) { pos += 1 }
+  let start = pos
+  while pos < value.len() && token(value[pos]) { pos += 1 }
+  if pos == start { return false }
+  if eq_ci(value[start..pos],wanted) { return true }
+  while pos < value.len() && (value[pos] == 32 || value[pos] == 9) { pos += 1 }
+  if pos < value.len() && value[pos] != 44 { return false }
+ }
+ false
+}

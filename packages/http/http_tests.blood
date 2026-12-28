@@ -1,0 +1,24 @@
+namespace blood_http
+
+test "HEAD metadata can exceed the decoded body limit" {
+ let body = [0u8;8]
+ let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nNEXT"
+ let (head,n,consumed) = parse_message(wire,mut body,true,true,false)?
+ assert n == 0 && consumed == head.end
+ assert wire.len()-consumed == 4
+ match try parse_message(wire,mut body,true,false,false) {
+  .Err(.TooLarge) => (), _ => assert false,
+ }
+ assert (try parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n",true)).is_err()
+ assert (try parse_head(b"POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 1048577\r\n\r\n",false)).is_err()
+}
+
+test "WebSocket rejects unoffered extensions and subprotocols" {
+ let key = b"dGhlIHNhbXBsZSBub25jZQ=="
+ let plain = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+ assert websocket_response(plain,parse_head(plain,true)?,key)?
+ let extension = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+ let protocol = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+ assert (try websocket_response(extension,parse_head(extension,true)?,key)).is_err()
+ assert (try websocket_response(protocol,parse_head(protocol,true)?,key)).is_err()
+}

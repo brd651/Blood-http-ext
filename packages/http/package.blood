@@ -1,0 +1,5 @@
+Package {
+ name: "blood_http"
+ version: "0.1.0"
+ ffi: Ffi { symbols: ["syscall", "calloc", "free", "__errno_location", "sendto", "recvfrom"] }
+}

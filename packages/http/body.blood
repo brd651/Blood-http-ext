@@ -1,0 +1,125 @@
+namespace blood_http
+
+priv fn append(mut out: [u8], pos: u64, data: [u8]) -> u64 fails { Error } {
+ if pos > out.len() || data.len() > out.len()-pos { fail Error.NoSpace }
+ for i in 0..data.len() { out[pos+i] = data[i] }
+ pos+data.len()
+}
+priv fn number(mut out: [u8], pos: u64, n: u64, base: u64) -> u64 fails { Error } {
+ let tmp = [0u8; 20]
+ let count = 0u64
+ let v = n
+ loop {
+  let digit = (v % base).to_u8()
+  tmp[count] = if digit < 10 { digit+48 } else { digit-10+97 }
+  count += 1
+  v /= base
+  if v == 0 { break }
+ }
+ if pos > out.len() || count > out.len()-pos { fail Error.NoSpace }
+ for i in 0..count { out[pos+i] = tmp[count-1-i] }
+ pos+count
+}
+priv fn clean(data: [u8]) -> bool {
+ if data.len() == 0 { return false }
+ for i in 0..data.len() { if data[i] < 33 || data[i] > 126 { return false } }
+ true
+}
+/// Encode a fixed-length request header. Body bytes follow separately.
+pub fn request_head(mut out: [u8], method: [u8], target: [u8], host: [u8], length: u64) -> u64 fails { Error } {
+ if !clean(method) || !clean(target) || !clean(host) || length > MAX_BODY { fail Error.Invalid }
+ for i in 0..method.len() { if !token(method[i]) { fail Error.Invalid } }
+ for i in 0..target.len() { if target[i] == 35 || target[i] == 92 { fail Error.Invalid } }
+ let p = append(mut out,0,method)?
+ p = append(mut out,p,b" ")?
+ p = append(mut out,p,target)?
+ p = append(mut out,p,b" HTTP/1.1\r\nHost: ")?
+ p = append(mut out,p,host)?
+ p = append(mut out,p,b"\r\nContent-Length: ")?
+ p = number(mut out,p,length,10)?
+ append(mut out,p,b"\r\n\r\n")?
+}
+pub fn response_head(mut out: [u8], status: u64, reason: [u8], length: u64) -> u64 fails { Error } {
+ if status < 100 || status > 599 || length > MAX_BODY { fail Error.Invalid }
+ if (status < 200 || status == 204 || status == 304) && length != 0 { fail Error.Invalid }
+ for i in 0..reason.len() { if reason[i] < 32 || reason[i] > 126 { fail Error.Invalid } }
+ let p = append(mut out,0,b"HTTP/1.1 ")?
+ p = number(mut out,p,status,10)?
+ p = append(mut out,p,b" ")?
+ p = append(mut out,p,reason)?
+ if status < 200 || status == 204 || status == 304 { return append(mut out,p,b"\r\n\r\n")? }
+ p = append(mut out,p,b"\r\nContent-Length: ")?
+ p = number(mut out,p,length,10)?
+ append(mut out,p,b"\r\n\r\n")?
+}
+priv fn hex(c: u8) -> u64 {
+ if c >= 48 && c <= 57 { return (c-48).to_u64() }
+ if c >= 65 && c <= 70 { return (c-65+10).to_u64() }
+ if c >= 97 && c <= 102 { return (c-97+10).to_u64() }
+ 16
+}
+priv fn chunk_line(data: [u8], start: u64) -> u64 fails { Error } {
+ let p = start
+ while p < data.len() {
+  if p-start >= 8192 { fail Error.TooLarge }
+  if data[p] == 10 { fail Error.Invalid }
+  if data[p] == 13 {
+   if p+1 >= data.len() { fail Error.Incomplete }
+   if data[p+1] != 10 { fail Error.Invalid }
+   return p
+  }
+  p += 1
+ }
+ fail Error.Incomplete
+}
+/// Decode a complete chunked body into caller storage. Returns decoded and consumed bytes.
+/// Chunk extensions are ignored after validation. Trailers are checked and discarded.
+pub fn decode_chunks(data: [u8], mut out: [u8]) -> (u64,u64) fails { Error } {
+ let pos = 0u64
+ let written = 0u64
+ loop {
+  let end = chunk_line(data,pos)?
+  let i = pos
+  let size = 0u64
+  while i < end && data[i] != 59 {
+   let digit = hex(data[i])
+   if digit == 16 { fail Error.Invalid }
+   if size > (MAX_BODY-digit)/16 { fail Error.TooLarge }
+   size = size*16+digit
+   i += 1
+  }
+  if i == pos { fail Error.Invalid }
+  while i < end { if data[i] < 32 || data[i] > 126 { fail Error.Invalid }; i += 1 }
+  pos = end+2
+  if size == 0 {
+   let trailers = 0u64
+   loop {
+    let stop = chunk_line(data,pos)?
+    if stop == pos { return (written, pos+2) }
+    trailers += 1
+    if trailers > MAX_HEADERS { fail Error.TooLarge }
+    let (name,_) = header_parts(data,pos,stop)?
+    let key = view(data,name)?
+    if eq_ci(key,b"content-length") || eq_ci(key,b"transfer-encoding") || eq_ci(key,b"host") { fail Error.Protocol }
+    pos = stop+2
+   }
+  }
+  if size > MAX_BODY-written { fail Error.TooLarge }
+  if written > out.len() || size > out.len()-written { fail Error.NoSpace }
+  if pos > data.len() || size > data.len()-pos || data.len()-pos-size < 2 { fail Error.Incomplete }
+  for j in 0..size { out[written+j] = data[pos+j] }
+  written += size
+  pos += size
+  if data[pos] != 13 || data[pos+1] != 10 { fail Error.Invalid }
+  pos += 2
+ }
+ (0,0)
+}
+/// Encode one nonempty chunk, or the final zero chunk for empty input.
+pub fn encode_chunk(mut out: [u8], data: [u8]) -> u64 fails { Error } {
+ if data.len() > MAX_BODY { fail Error.TooLarge }
+ let p = number(mut out,0,data.len(),16)?
+ p = append(mut out,p,b"\r\n")?
+ p = append(mut out,p,data)?
+ append(mut out,p,b"\r\n")?
+}
