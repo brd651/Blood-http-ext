@@ -1,0 +1,179 @@
+namespace blood_http_tls
+
+/// Recheck the binding on checkout and return after any policy change.
+pub struct Binding {
+ pub authority: str, pub port: u16,
+ pub dns_generation: u64, pub expires_at_ns: u64,
+ pub trust_generation: u64, pub identity_generation: u64
+}
+pub fn Binding.matches(a: Binding, b: Binding, now_ns: u64) -> bool {
+ a.port != 0 && a.port == b.port && a.authority != "" && a.authority == b.authority &&
+ now_ns < a.expires_at_ns && now_ns < b.expires_at_ns &&
+ a.dns_generation == b.dns_generation && a.trust_generation == b.trust_generation &&
+ a.identity_generation == b.identity_generation
+}
+
+pub enum Error { Timeout, Cancelled, Io, Protocol, Authentication, Truncated, Invalid }
+
+/// After an attempted write, delivery may be uncertain until a complete response.
+pub struct Progress { pub accepted: u64, pub attempted: bool, pub flushed: bool }
+pub fn Progress.new() -> Progress { Progress { accepted: 0, attempted: false, flushed: false } }
+
+priv fn check_deadline(deadline: u64) needs { std.sys.Clock } fails { Error } {
+ if std.tasks.scope_cancelled() { fail Error.Cancelled }
+ if std.sys.Clock.now() >= deadline { fail Error.Timeout }
+}
+
+priv fn wait_for(fd: std.os.BorrowedFd, read: bool, write: bool, deadline: u64)
+ needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+ check_deadline(deadline)?
+ let interest = if !read { std.sys.Interest.of(.Writable) }
+  else if write { std.sys.Interest.of(.Readable).with(.Writable) }
+  else { std.sys.Interest.of(.Readable) }
+ let poll = std.sys.Poll.open() catch { _ => fail Error.Io }
+ defer { std.sys.Poll.close(mut poll) ?? () }
+ std.sys.Poll.register_fd(mut poll,fd,std.sys.Token { raw: 1 },interest) catch { _ => fail Error.Io }
+ let events: Vec<std.sys.PollEvent> = []
+ loop {
+  if std.tasks.scope_cancelled() { fail Error.Cancelled }
+  let now = std.sys.Clock.now()
+  if now >= deadline { fail Error.Timeout }
+  let slice = std.num.min(deadline-now,50000000u64)
+  let n = std.sys.Poll.wait(mut poll,mut events,.Some(slice)) catch { _ => fail Error.Io }
+  if n != 0 { check_deadline(deadline)?; break }
+ }
+}
+
+priv fn prepare(move fd: std.os.Fd, deadline: u64) -> std.os.Fd
+ needs { std.sys.Net, std.sys.Clock } fails { Error } {
+ std.sys.Net.set_nonblocking(fd,true) catch { _ => { std.sys.Net.close_quiet(move fd); fail Error.Io } }
+ check_deadline(deadline) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+ move fd
+}
+
+/// Use the remaining request budget for TCP setup before handing the fd to TLS.
+pub fn connect(addr: std.sys.SocketAddr, deadline: u64) -> std.os.Fd
+ needs { std.sys.Net, std.sys.Clock } fails { Error } {
+ check_deadline(deadline)?
+ let now = std.sys.Clock.now()
+ if now >= deadline { fail Error.Timeout }
+ let left = deadline-now
+ let timeout = std.os.Timespec { sec: (left/1000000000).to_i64(), nsec: (left%1000000000).to_i64() }
+ let fd = std.sys.Net.connect(addr,.Some(timeout)) catch { _ => { check_deadline(deadline)?; fail Error.Io } }
+ prepare(move fd,deadline)?
+}
+
+/// Caller owns the nonblocking listener. Accept one ready connection.
+pub fn accept(listener: std.os.Fd, deadline: u64) -> std.os.Fd
+ needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+ wait_for(listener.borrow(),true,false,deadline)?
+ let fd = std.sys.Net.accept(listener) catch { _ => fail Error.Io }
+ prepare(move fd,deadline)?
+}
+
+/// Adopt a new provider handshake. The external absolute deadline covers all stages.
+pub fn establish(move hs: tls.io.Handshake, deadline: u64, require_client: bool) -> tls.io.Stream
+ needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+ loop (cur: tls.io.Handshake = hs) {
+  check_deadline(deadline) catch { err => { cur.close(); fail err } }
+  let progress = cur.advance() catch { _ => fail Error.Protocol }
+  match progress {
+   .Waiting(next) => {
+    let write = next.wants_write()
+    wait_for(next.borrow_fd(),!write,write,deadline) catch { err => { next.close(); fail err } }
+    continue(next)
+   },
+   .Open(stream) => {
+    check_deadline(deadline) catch { err => { stream.close(); fail err } }
+    if stream.alpn() != .Some("http/1.1") { stream.close(); fail Error.Protocol }
+    if require_client && stream.verified_client().is_none() {
+     stream.close()
+     fail Error.Authentication
+    }
+    break stream
+   },
+  }
+ }
+}
+
+pub fn authorized(stream: tls.io.Stream, pins: [[u8;32]], now: std.time.Timestamp) -> bool {
+ match stream.verified_client() { .Some(peer) => peer.allowed(pins,now), .None => false }
+}
+
+/// Send a complete byte range in bounded chunks. Retain progress on error.
+/// Any failure consumes and closes the stream. Never replay a partial exchange.
+pub fn send(move s: tls.io.Stream, bytes: [u8], mut sent: Progress, deadline: u64) -> tls.io.Stream
+ needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+ sent = Progress.new()
+ let cursor = blood_http.WriteCursor.new()
+ loop (cur: tls.io.Stream = s) {
+  check_deadline(deadline) catch { err => { cur.close(); fail err } }
+  if cursor.done(bytes.len()) {
+   match cur.flush() {
+    .Done => { sent.flushed = true; break cur },
+    .Failed { .. } => { cur.close(); fail Error.Io },
+    .Pending => {
+     wait_for(cur.borrow_fd(),false,true,deadline) catch { err => { cur.close(); fail err } }
+     continue(cur)
+    },
+   }
+  }
+  let pending = cursor.pending(bytes) catch { _ => { cur.close(); fail Error.Invalid } }
+  let size = std.num.min(pending.len(),16384u64)
+  sent.attempted = true
+  let (next,result) = cur.write(pending[0..size])
+  match result {
+   .Moved { n } => {
+    if n == 0 || n > size { next.close(); fail Error.Protocol }
+    cursor.advance(n,bytes.len()) catch { _ => { next.close(); fail Error.Invalid } }
+    sent.accepted += n
+   },
+   .Blocked => {
+    wait_for(next.borrow_fd(),false,true,deadline) catch { err => { next.close(); fail err } }
+   },
+   _ => { next.close(); fail Error.Io }
+  }
+  continue(next)
+ }
+}
+
+/// Append at most one TLS plaintext record. Consume buffered data before waiting.
+/// The caller passes an empty buffer, then feeds its contents to HeadReader
+/// and BodyReader, retaining any bytes after the current message.
+pub fn receive(move s: tls.io.Stream, mut plain: std.bytes.Bytes, deadline: u64)
+ -> (tls.io.Stream,bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+ if plain.len() != 0 { s.close(); fail Error.Invalid }
+ loop (cur: tls.io.Stream = s) {
+  check_deadline(deadline) catch { err => { cur.close(); fail err } }
+  let (next,result) = cur.read(mut plain)
+  match result {
+   .Moved { .. } => break (next,false),
+   .Ended => break (next,true),
+   .Blocked => {
+    wait_for(next.borrow_fd(),true,next.wants_write(),deadline) catch { err => { next.close(); fail err } }
+    continue(next)
+   },
+   .Failed { error } => {
+    next.close()
+    if error is tls.Error.Truncated { .. } { fail Error.Truncated }
+    fail Error.Protocol
+   }
+  }
+ }
+}
+
+/// Bound the close-notify drain and consume even a pending shutdown.
+pub fn finish(move s: tls.io.Stream, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+ check_deadline(deadline) catch { err => { s.close(); fail err } }
+ loop (state: tls.io.Shutdown = s.shutdown_write()) {
+  match state {
+   .Done => break,
+   .Failed { .. } => fail Error.Io,
+   .Pending { closing } => {
+    wait_for(closing.borrow(),false,true,deadline) catch { err => { closing.close(); fail err } }
+    check_deadline(deadline) catch { err => { closing.close(); fail err } }
+    continue(closing.finish())
+   }
+  }
+ }
+}

@@ -1,4 +1,35 @@
-# Blood HTTP 1.0.0
+# Blood HTTP 1.2.0
+
+[Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
+
+## Streaming and connection lifecycle
+
+The additive `ServerStream` in `packages/http/server_stream.blood` tracks
+incremental request parsing, bounded body delivery, response payload progress,
+idle and total deadlines, and timed drain. The driver retains unconsumed input
+and acknowledges only bytes actually sent. Check the deadline before each
+step and call `progress` only after real I/O. Once draining, finish the
+current request and close without accepting another. Abort on failed I/O.
+Use `try_read`, `try_write` and `try_accept` for nonblocking operations.
+An empty option means readiness must be awaited.
+
+The optional `adapters/runtime` package attaches a socket to the runtime
+poller and reserves declared bytes and a descriptor from the runtime budget.
+Detach before closing the socket. The session driver owns buffers and socket
+lifetimes and adjusts read/write interest when downstream capacity changes.
+The caller must retain pipelined bytes and bound dispatch work per session.
+
+`OriginPool` owns idle sockets for one authority. Use the DNS adapter's
+`resolve_targets` and `refresh` to update candidates and monotonic expiry.
+Resolve again on configuration changes or expiry. Keep the original authority
+for Host and TLS verification. A checkout owns its socket until released or
+closed. Use `Checkout.send` and `Checkout.receive` to borrow the owned socket
+for I/O. Use `Checkout.detach` to transfer ownership out of the pool.
+Return only fully consumed reusable responses. Discard on failure.
+`send_request` updates `RequestProgress` after each successful write.
+Any failure after a prefix was sent has uncertain delivery. Never automatically
+replay an unsafe request. Keep TLS identity and trust configurations in
+separate pools when using the optional existing Blood-TLS adapter.
 
 A bounded HTTP/1.1 and WebSocket library for Blood 0.0.25 on Linux x86-64.
 The codec uses caller-owned buffers. The optional TCP transport uses Linux
@@ -143,9 +174,17 @@ family and port with a caller-provided resolver. Use the original host
 in the request and keep a separate pool for each origin. See the
 [loopback application](tests/adapters.py) for the full workspace setup.
 
+## HTTPS and mutual authentication
+
+The [optional TLS adapter](integration/README.md) uses the existing native
+Blood-TLS workspace. Its `connect`, `accept`, `establish`, `send`, `receive` and `finish`
+functions carry a common deadline. Use distinct identity, trust and DNS generations
+when reusing a connection. Run `make tls` to test the six-library consumer
+with the existing provider and local peers.
+
 ## Release checks
 
-Run `make qualify` to build and check the 1.0.0 artifacts. See the
+Run `make qualify` to build and check the 1.2.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[core API snapshot](docs/api-1.0.txt) records the package grants and declarations.
+[API snapshot](docs/api-1.2.txt) records the package grants and declarations.

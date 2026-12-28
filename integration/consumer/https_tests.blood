@@ -1,0 +1,238 @@
+namespace blood_integration
+
+// Public, deterministic fixture material. No system roots or credentials.
+priv fn key(n: u8) -> [u8;32] {
+ let k = [0u8;32]
+ k[31] = n
+ k
+}
+priv fn serial(n: u8) -> [u8;16] {
+ let s = [0u8;16]
+ s[0] = 128
+ s[15] = n
+ s
+}
+priv fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1800000000000000000i64 } }
+priv fn validity() -> tls.CertValidity {
+ tls.CertValidity { not_before: std.time.Timestamp { ns: 1700000000000000000i64 },
+  not_after: std.time.Timestamp { ns: 1900000000000000000i64 } }
+}
+priv fn root_cert() -> Vec<u8> fails { tls.CertWriteError } {
+ tls.cert_ca_p256(tls.CertAuthority { common_name: "Integration fixture", key: key(11),
+  serial: serial(1), validity: validity() })?
+}
+priv fn identity(root: [u8]) -> tls.TlsServer fails { tls.CertWriteError,tls.ServerConfigError } {
+ let leaf = tls.cert_leaf_p256("archive.test",validity(),root,key(11),key(12),serial(2))?
+ let chain = tls.cert_pem(leaf.view_of())
+ let ca = tls.cert_pem(root)
+ chain.push_bytes(ca.view_of())
+ let pem = tls.p256_pkcs8_pem(key(12))?
+ defer { std.crypto.Wipe.wipe_in_place(mut pem) }
+ let id = tls.ServerIdentity.from_pem(chain.view_of(),pem.view_of(),["archive.test"])?
+ tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: .Some(0), alpn: ["http/1.1"] })?
+}
+
+priv fn check_response(wire: [u8], expected: [u8]) -> bool fails { blood_http.Error } {
+ let reader = blood_http.HeadReader.new()
+ let headers = [0u8;256]
+ let used = reader.feed(wire,mut headers)?
+ let head = reader.finish(headers,true)?
+ let response = blood_http.BodyReader.new(head.framing,36)
+ let out = [0u8;36]
+ let (read,written) = response.feed(wire[used..wire.len()],mut out,true)?
+ read+used == wire.len() && response.done() && written == 36 && std.bytes.eq(out,expected)
+}
+
+// Modes 0 and 1 use HTTPS and mTLS respectively. Modes 2–6 must fail.
+priv fn client(ip: u32, port: u16, mode: u8, root: [u8], leaf: [u8], expected: [u8],
+ until: u64) -> Result<bool,str> needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+ try {
+  let roots = tls.TrustStore.new()
+  if mode != 3 { roots.insert_der(root)? }
+  let name = if mode == 2 { "wrong.test" } else { "archive.test" }
+  let now = if mode == 4 { std.time.Timestamp { ns: 2000000000000000000i64 } } else { wall() }
+  let cfg = tls.ClientConfig { server_name: .Dns { name }, roots, alpn: ["http/1.1"] }
+  let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip),port)
+  let fd = blood_http_tls.connect(addr,until)?
+  let start: tls.TlsHandshake = try {
+   if mode == 1 || mode == 6 {
+    let pem = tls.p256_pkcs8_pem(key(13))?
+    defer { std.crypto.Wipe.wipe_in_place(mut pem) }
+    let chain = tls.cert_pem(leaf)
+    let id = tls.ClientIdentity.from_pem(chain.view_of(),pem.view_of())?
+    tls.TlsHandshake.client_with_identity(move cfg,move id,[32u8;32],now)
+   } else { tls.TlsHandshake.client(move cfg,[mode+45u8;32],now) }
+  } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+  let hs = tls.io.Handshake.from_client_handshake(move start,move fd,0,10000)
+  let connection = blood_http_tls.establish(move hs,until,false)?
+  let sent = blood_http_tls.Progress.new()
+  let request = b"GET /summary HTTP/1.1\r\nHost: archive.test\r\nConnection: close\r\n\r\n"
+  let conn = blood_http_tls.send(move connection,request,mut sent,until)?
+  let body = std.bytes.Bytes.new()
+  let (rest,ended) = blood_http_tls.receive(move conn,mut body,until)?
+  // This request explicitly asks the server to close. Require its
+  // authenticated close alert before releasing the local endpoint.
+  let trailing = std.bytes.Bytes.new()
+  let (closed,notified) = blood_http_tls.receive(move rest,mut trailing,until)?
+  closed.close()
+  Result.Ok(!ended && notified && sent.flushed && sent.accepted == request.len() && check_response(body.view_of(),expected)?)
+ } catch {
+  blood_http_tls.Error.Timeout => Result.Err { error: "timeout" },
+  blood_http_tls.Error.Protocol => Result.Err { error: "protocol" },
+  blood_http_tls.Error.Io => Result.Err { error: "transport" },
+  _ => Result.Err { error: "request rejected" }
+ }
+}
+
+priv fn serve(listener: std.os.Fd, srv: tls.TlsServer, mode: u8, root: [u8], pin: [u8;32],
+ summary: [u8], until: u64) -> Result<bool,str> needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+ try {
+  let wire = [0u8;256]
+  let n = blood_http.response_head(mut wire,200,b"OK",summary.len())?
+  for i in 0..summary.len() { wire[n+i] = summary[i] }
+  let required = mode == 1 || mode == 5 || mode == 6
+  let roots = tls.TrustStore.new()
+  roots.insert_der(root)?
+  let fd = blood_http_tls.accept(listener,until)?
+  let hs = if required {
+   let hs = srv.handshake_with_client_auth([61u8;32],.Required,move roots,wall())
+   tls.io.Handshake.from_server_manual(move hs,move fd)
+  } else { tls.io.Handshake.server_manual(srv,move fd,[62u8;32]) }
+  let conn = blood_http_tls.establish(move hs,until,required)?
+  let request = std.bytes.Bytes.new()
+  let (peer,eof) = blood_http_tls.receive(move conn,mut request,until)?
+  let pins: Vec<[u8;32]> = if mode == 6 { [[0u8;32]] } else { [pin] }
+  if eof || (required && !blood_http_tls.authorized(peer,pins.view_of(),wall())) ||
+   !std.bytes.eq(request.view_of(),b"GET /summary HTTP/1.1\r\nHost: archive.test\r\nConnection: close\r\n\r\n") {
+   peer.close()
+   Result.Ok(false)
+  } else {
+   let sent = blood_http_tls.Progress.new()
+   let done = blood_http_tls.send(move peer,wire[0..n+summary.len()],mut sent,until)?
+   blood_http_tls.finish(move done,until)?
+   Result.Ok(sent.flushed)
+  }
+ } catch {
+  blood_http_tls.Error.Timeout => Result.Err { error: "timeout" },
+  blood_http_tls.Error.Protocol => Result.Err { error: "protocol" },
+  blood_http_tls.Error.Io => Result.Err { error: "transport" },
+  _ => Result.Err { error: "connection rejected" }
+ }
+}
+
+test "combined recording recovery, discovery, HTTPS and required client identity" {
+ provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+           std.tasks.Tasks = std.tasks.PoolTasks, blood_storage.Native, blood_dns.Linux, std.Unsafe } {
+  let all = brt_resources.Limits { jobs: 2, bytes: 2097152, fds: 32 }
+  let group = brt_resources.Limits { jobs: 1, bytes: 1048576, fds: 16 }
+  let .Some(budget) = brt_resources.Budget.new(all,[group,group]) else { assert false; return }
+  let cost = brt_resources.Cost { bytes: 1048576, fds: 16 }
+  let writer = budget.reserve(0,cost)?
+  let summary = archive()?
+  assert summary[0] == 7 && summary[1] == 1 && summary[2] == 1 && summary[3] == 64
+  assert (try budget.reserve(0,cost)).is_err()
+  let queue = blood_storage_runtime.WriterQueue.new(1)?
+  let next = blood_storage.Batch.new()
+  assert next.put(b"active",b"8")
+  let pending = queue.submit_commit(next)?
+  assert (try queue.submit_replace()) is .Err(blood_storage_runtime.WriterError.Full)
+  let network = budget.reserve(1,cost)?
+  let root = root_cert()?
+  let leaf = tls.cert_client_p256("monitor.test",validity(),root.view_of(),key(11),key(13),serial(3))?
+  let pin = [0u8;32]
+  tls.hash_into(.Sha256,leaf.view_of(),mut pin)
+  let srv = identity(root.view_of())?
+  defer srv.close()
+  let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 8 })?
+  defer std.sys.Net.close_quiet(move listener)
+  std.sys.Net.set_nonblocking(listener,true)?
+  let port = std.sys.Net.local_port(listener)?
+  let dns = blood_dns.Server.V4 { ip: 0x7f000001, port: LOCAL_DNS_PORT }
+  let resolver = blood_dns.Resolver.new([dns],1,2000000000)?
+  let shared = blood_dns.ResolverCoordinator.new(1,2)?
+  let when = std.perf.now_ns()+2000000000
+  let host = blood_dns.Name.parse(b"archive.test")?
+  let owner = shared.subscribe(dns,host,.A,1,when,when)?
+  let other = shared.subscribe(dns,host,.A,1,when,when)?
+  for mode in 0u8..7u8 {
+   let until = std.sys.Clock.now()+10000000000
+   let results = blood_http_dns.resolve_targets(mut resolver,b"archive.test",port,until,mode.to_u64()+1)?
+   assert results.addresses.len() == 1
+   let .Found { answers, .. } = results.ipv6 else { assert false; return }
+   assert answers.len() == 0 && results.expires_at_ns > std.perf.now_ns()
+   let .V4 { ip, .. } = results.addresses[0] else { assert false; return }
+   assert ip == 0x7f000001
+   let (answer,done) = scope {
+    let request = fork { client(ip,port,mode,root.view_of(),leaf.view_of(),summary,until) }
+    if mode == 0 {
+     assert shared.cancel(owner) && shared.fd(other).is_some()
+     assert shared.cancel(other) && shared.fd(other).is_none()
+     assert !queue.drained()
+    }
+    let answer = serve(listener,srv,mode,root.view_of(),pin,summary,until)
+    let done = std.tasks.Task.join<Result<bool,str>,std.tasks.NoError>(move request)
+    (answer,done)
+   }
+   assert !(answer is .Err("timeout"))
+   assert !(done is .Ok(.Err("timeout")))
+   if mode <= 1 {
+    assert !(done is .Ok(.Err("protocol")))
+    assert !(done is .Ok(.Err("transport")))
+    assert !(done is .Ok(.Err("request rejected")))
+    assert !(done is .Ok(.Ok(false)))
+    assert !(answer is .Err("protocol"))
+    assert !(answer is .Err("transport"))
+    assert answer == Result.Ok(true)
+    assert done is .Ok(.Ok(true))
+   } else {
+    assert answer != Result.Ok(true)
+    assert done is .Ok(_)
+    assert !(done is .Ok(.Ok(true)))
+   }
+  }
+  blood_dns.ResolverCoordinator.shutdown(move shared)
+  queue.stop()
+  assert queue.cancel_wait(pending)
+  let .Some(cancelled) = queue.take() else { assert false; return }
+  assert cancelled.ticket == pending && cancelled.outcome is .Cancelled && queue.drained()
+  assert budget.release(network) && budget.release(writer)
+  let drained = budget.usage()
+  assert drained.jobs == 0 && drained.bytes == 0 && drained.fds == 0
+ }
+}
+
+test "pool binding expires and credentials cannot cross generations" {
+ let active = blood_http_tls.Binding { authority: "archive.test", port: 443, dns_generation: 2,
+  expires_at_ns: 100, trust_generation: 8, identity_generation: 3 }
+ assert active.matches(active,99) && !active.matches(active,100)
+ let next = blood_http_tls.Binding { authority: "archive.test", port: 443, dns_generation: 2,
+  expires_at_ns: 100, trust_generation: 8, identity_generation: 4 }
+ assert !active.matches(next,5)
+}
+
+test "expired connect and silent TLS peer respect the outer deadline" {
+ provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+  let root = root_cert()?
+  let srv = identity(root.view_of())?
+  defer srv.close()
+  let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 2 })?
+  defer std.sys.Net.close_quiet(move listener)
+  std.sys.Net.set_nonblocking(listener,true)?
+  let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+  match try blood_http_tls.connect(target,std.sys.Clock.now()) {
+   .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+   .Err(e) => assert e is .Timeout,
+  }
+  let deadline = std.sys.Clock.now()+2000000000
+  let silent = blood_http_tls.connect(target,deadline)?
+  defer std.sys.Net.close_quiet(move silent)
+  let accepted = blood_http_tls.accept(listener,deadline)?
+  let handshake = tls.io.Handshake.server_manual(srv,move accepted,[81u8;32])
+  let limit = std.sys.Clock.now()+20000000
+  match try blood_http_tls.establish(move handshake,limit,false) {
+   .Ok(stream) => { stream.close(); assert false },
+   .Err(e) => assert e is .Timeout,
+  }
+  assert std.sys.Clock.now() >= limit
+ }
+}

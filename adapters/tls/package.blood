@@ -1,0 +1,11 @@
+Package {
+ name: "blood_http_tls"
+ version: "1.2.0"
+ caps: [.Clock, .Fs, .Net]
+ ffi: Ffi {}
+ deps: [
+  Dep { name: "blood_http", source: .Path { path: "../../packages/http" }, allow_ffi: true }
+  Dep { name: "tls", caps: [.Fs] }
+  Dep { name: "tls.io", caps: [.Fs, .Net] }
+ ]
+}

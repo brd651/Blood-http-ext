@@ -1,0 +1,34 @@
+namespace blood_http_runtime
+
+/// Registration and reservation belong to one session. The caller owns
+/// the socket, and must detach before closing it.
+@derive(Copy)
+pub struct Attachment {
+ priv registration: brt_events.Registration, priv lease: brt_resources.Lease,
+}
+pub enum DriverError {
+ Budget { reason: brt_resources.Denied }, Poll { reason: brt_events.Error },
+}
+pub fn attach(mut poller: brt_events.Poller, mut budget: brt_resources.Budget,
+ socket: blood_http.Socket, group: u64, bytes: u64) -> Attachment
+ needs { brt_events.Native, std.Unsafe } fails { DriverError } {
+ let lease = budget.reserve(group,brt_resources.Cost { bytes, fds: 1 }) catch { e => { fail DriverError.Budget { reason: e } } }
+ let registration = poller.add(socket.fd(),brt_events.READ) catch { e => { let _ = budget.release(lease); fail DriverError.Poll { reason: e } } }
+ Attachment { registration, lease }
+}
+pub fn Attachment.registration(a: Attachment) -> brt_events.Registration { a.registration }
+/// Disable read interest during backpressure. The owner resumes on capacity.
+pub fn Attachment.interest(a: Attachment, mut poller: brt_events.Poller,
+ readable: bool, writable: bool) needs { brt_events.Native, std.Unsafe } fails { brt_events.Error } {
+ let flags = if readable { brt_events.READ } else { 0u32 }
+ if writable { flags |= brt_events.WRITE }
+ poller.modify(a.registration,flags)?
+}
+/// Consume only after successful removal. A stale event is ignored by
+/// Poller.current before dispatch. Socket closure remains the owner's duty.
+pub fn detach(a: Attachment, mut poller: brt_events.Poller, mut budget: brt_resources.Budget)
+ needs { brt_events.Native, std.Unsafe } fails { brt_events.Error } {
+ let removed = try poller.remove(a.registration)
+ let _ = budget.release(a.lease)
+ removed?
+}

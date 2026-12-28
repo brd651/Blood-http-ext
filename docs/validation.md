@@ -1,4 +1,18 @@
-# Blood-http 1.0.0 compatibility and validation
+# Blood-http compatibility and validation
+
+## 1.2.0
+
+The runtime monitor checks fast and stalled clients, freezes response
+content across partial writes and drains admitted sessions. A controlled
+resolver switches between two persistent services under one authority.
+Use Blood-dns 1.2.0 for the optional DNS adapter. The separate
+[combined consumer](../integration/README.md) runs HTTPS and required mTLS
+with the existing TLS workspace. Run `make tls` with `BLOOD_TLS` set.
+The default qualification target requires only the DNS and runtime siblings.
+
+See [release checks](release.md) and the [current API snapshot](api-1.2.txt).
+
+## Historical 1.0.0 baseline
 
 Keep using the original request and response helpers and
 `parse_message` for buffered messages up to 1 MiB. For larger fixed-length
@@ -21,7 +35,7 @@ Blood-TLS is a separate project. The transport test simulated partial writes
 and decrypted input. No live HTTPS session was qualified. HTTP/2, HTTP/3
 and WebSocket extension negotiation are outside this profile.
 
-## Reproducing the release checks
+### Historical release checks
 
 Linux x86-64, Blood 0.0.25 and its bundled standard library, Clang 21,
 GNU Make, binutils, coreutils and Python 3 were used. Set `BLOOD` and

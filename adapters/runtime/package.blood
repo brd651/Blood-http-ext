@@ -1,0 +1,10 @@
+Package {
+ name: "blood_http_runtime"
+ version: "1.2.0"
+ ffi: Ffi {}
+ deps: [
+  Dep { name: "blood_http", source: .Path { path: "../../packages/http" }, allow_ffi: true },
+  Dep { name: "brt_events", source: .Path { path: "../../../blood-runtime/packages/events" }, allow_ffi: true },
+  Dep { name: "brt_resources", source: .Path { path: "../../../blood-runtime/packages/resources" }, allow_ffi: true }
+ ]
+}

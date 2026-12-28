@@ -47,6 +47,11 @@ pub fn ConnectionPool.exchange(mut pool: ConnectionPool, request: [u8], mut wire
 priv fn pooled_exchange(socket: Socket, request: [u8], mut wire: [u8], mut body: [u8],
  is_head: bool, deadline: u64) -> (Head,u64,bool) needs { Linux, std.Unsafe } fails { Error } {
  write_all(socket,request,deadline)?
+ read_pooled_response(socket,mut wire,mut body,is_head,deadline)?
+}
+/// Read a bounded response without sending any request bytes.
+pub fn read_pooled_response(socket: Socket, mut wire: [u8], mut body: [u8],
+ is_head: bool, deadline: u64) -> (Head,u64,bool) needs { Linux, std.Unsafe } fails { Error } {
  let (head,mode,used,total) = read_response_head(socket,mut wire,is_head,false,deadline)?
  if mode.tunnel { fail Error.Protocol }
  if mode.no_body {

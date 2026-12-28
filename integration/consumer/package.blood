@@ -1,0 +1,22 @@
+Package {
+ name: "blood_integration"
+ version: "1.2.0"
+ caps: [.Clock, .Net, .Fs, .Scheduler]
+ test_caps: [.Clock, .Net, .Fs, .Scheduler]
+ ffi: Ffi {}
+ deps: [
+  Dep { name: "tls", caps: [.Fs] },
+  Dep { name: "tls.io", caps: [.Fs,.Net] },
+  Dep { name: "blood_http", source: .Path { path: "../../packages/http" }, allow_ffi: true },
+  Dep { name: "blood_http_tls", source: .Path { path: "../../adapters/tls" }, caps: [.Clock,.Net,.Fs], allow_ffi: true },
+  Dep { name: "blood_http_dns", source: .Path { path: "../../adapters/dns" }, allow_ffi: true },
+  Dep { name: "blood_dns", source: .Path { path: "../../../blood-dns/packages/dns" }, allow_ffi: true },
+  Dep { name: "blood_crypto", source: .Path { path: "../../../blood-crypto/packages/blood_crypto" }, allow_ffi: true },
+  Dep { name: "blood_storage_runtime", source: .Path { path: "../../../blood-storage/adapters/runtime" }, caps: [.Scheduler], allow_ffi: true },
+  Dep { name: "blood_storage", source: .Path { path: "../../../blood-storage/packages/storage" }, allow_ffi: true },
+  Dep { name: "blood_compression", source: .Path { path: "../../../blood-compression/packages/compression" } },
+  Dep { name: "blood_recording_index", source: .Path { path: "../../../blood-compression/adapters/index" } },
+  Dep { name: "blood_capture", source: .Path { path: "../../../blood-capture/packages/capture" }, allow_ffi: true },
+  Dep { name: "brt_resources", source: .Path { path: "../../../blood-runtime/packages/resources" }, allow_ffi: true }
+ ]
+}

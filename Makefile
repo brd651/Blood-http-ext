@@ -51,8 +51,13 @@ DNS ?= ../blood-dns
 .PHONY: adapters
 adapters: check
 	DNS="$(abspath $(DNS))" RUNTIME="$(abspath $(RUNTIME))" python3 tests/adapters.py
+	DNS="$(abspath $(DNS))" RUNTIME="$(abspath $(RUNTIME))" python3 tests/monitor.py
 
 .PHONY: qualify
 qualify:
 	$(MAKE) package
 	$(MAKE) interop adapters
+
+.PHONY: tls
+tls: check
+	python3 tests/tls.py

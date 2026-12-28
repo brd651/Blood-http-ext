@@ -1,0 +1,20 @@
+# Native six-package consumer
+
+The optional `blood_http_tls` package drives an existing `tls.io` handshake and stream. The caller supplies the exact authority, configured trust and any client credentials. Use the external deadline mode with an absolute monotonic nanosecond deadline across DNS, connect, handshake, HTTP and shutdown. Create a fresh provider handshake and pass exclusive ownership to `establish`. Only HTTP/1.1 is accepted here. Each successful send or receive returns the next stream owner. On error the driver consumes the stream. Never close a borrowed descriptor or reuse an uncertain exchange.
+
+Pass an empty buffer to `receive` and keep unconsumed bytes across HTTP reader calls. One record can contain several messages or part of a message. Maintain a fresh `Progress` record per send. It tracks attempted and accepted plaintext independently of delivery. Recheck `Binding.matches` when retiring idle streams and returning checked-out streams. Give every changed credential, trust set and resolver configuration a new generation. Authenticate against the actual hostname, authorize each protected request against current policy, and fail closed on verification errors.
+
+## Integration run
+
+Place the six sibling checkouts and Blood-runtime 1.15.0 under one parent with lowercase names such as `blood-dns`. Use Blood 0.0.25 and its matching standard library. Point `BLOOD_TLS` at the existing native mTLS workspace that provides `pkg/tls`, `pkg/tls/io` and `pkg/verify`. Run `python3 tests/tls.py` from Blood-http. Override `LIBRARIES` to use a different parent. The test copies the provider into a temporary consumer workspace. No TLS source is vendored here.
+
+The test uses local test credentials only. It writes and reopens a disposable indexed recording, checks frame integrity, makes controlled DNS requests and exchanges the summary over TLS with and without required client authentication. Python owns the local DNS fixture and build orchestration. The application, certificates, TLS transport, hash and six libraries use Blood. The small recording fits inside one batch. Large application recordings should retain immutable files separately and publish a verified generation reference. These checks do not establish hardware power-loss behavior or an independent security assessment.
+
+The checked provider is the native Milestone 3 workspace based on
+`427981f4d5a53da52eaa1f70b75170bd23c2de46`. The runner matches the paths
+and SHA-256 digests of its Blood sources before compilation. A different
+provider needs its own verification. The exercise appends a torn frame to
+the restored copy, recovers the last committed generation and serves its
+summary while a one-slot storage queue is full. It cancels the two DNS
+subscriptions independently, drains the queue and checks that all reserved
+jobs, bytes and descriptors have returned to zero.
