@@ -1,0 +1,23 @@
+namespace blood_http_ext
+
+test "stream limits drain and partial response ownership" {
+ let limits = StreamLimits { header_bytes: 256, body_bytes: 4, pending_bytes: 2,
+  request_ns: 100, idle_ns: 50 }
+ let s = ServerStream.new(limits,0)?
+ let head = [0u8;256]
+ let n = s.feed_head(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nabc",mut head)?
+ assert n > 0
+ let _ = s.finish_head(head)?
+ let out = [0u8;32]
+ let (used,written) = s.feed_body(b"abcd",mut out,false)?
+ assert used == 2 && written == 2
+ let (used,written) = s.feed_body(b"cd",mut out,false)?
+ assert used == 2 && written == 2
+ s.drain(80)
+ let response = [0u8;128]
+ let _ = s.begin_response(mut response,200,b"OK",3,false)?
+ s.sent(2)?
+ assert (try s.finish(10)).is_err()
+ s.sent(1)?
+ assert !s.finish(10)?
+}

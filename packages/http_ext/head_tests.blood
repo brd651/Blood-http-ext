@@ -1,0 +1,18 @@
+namespace blood_http_ext
+
+test "fixed framing and strict request boundaries" {
+ let buf = [0u8;256]
+ let n = request_head(mut buf,b"POST",b"/items",b"localhost",3)?
+ let p = append(mut buf,n,b"abcNEXT")?
+ let body = [0u8;32]
+ let (h,count,used) = parse_message(buf[0..p],mut body,false,false,false)?
+ assert count == 3 && used == n+3 && std.bytes.eq(body[0..count],b"abc")
+ assert std.bytes.eq(view(buf,h.first)?,b"POST")
+ assert (try parse_head(b"POST / HTTP/1.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET / HTTP/1.1\r\n folded: x\r\n\r\n",false)).is_err()
+ match try parse_head(b"GET / HTTP/1.1\r\nHost:",false) {
+  .Err(.Incomplete) => (), _ => assert false,
+ }
+ assert (try request_head(mut buf,b"GET",b"/",b"x\r\nInjected: yes",0)).is_err()
+}

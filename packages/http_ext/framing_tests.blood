@@ -1,0 +1,35 @@
+namespace blood_http_ext
+
+test "validated trailers remain available after incremental completion" {
+ let r = BodyReader.new(.Chunked,10)
+ let out = [0u8;10]
+ assert (try r.trailers()).is_err()
+ let _ = r.feed(b"1\r\nx\r\n0\r\nX-Check: yes\r\n\r\n",mut out,true)?
+ assert std.bytes.eq(r.trailers()?,b"X-Check: yes\r\n")
+ let bad = BodyReader.new(.Chunked,10)
+ assert (try bad.feed(b"0\r\nContent-Length: 0\r\n\r\n",mut out,true)).is_err()
+}
+
+test "every header and chunk boundary preserves pipelined bytes" {
+ let wire = b"POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nNEXT"
+ for split in 0..wire.len() {
+  let storage = [0u8;256]
+  let head = HeadReader.new()
+  let n = head.feed(wire[0..split],mut storage)?
+  let m = head.feed(wire[split..wire.len()],mut storage)?
+  let h = head.finish(storage,false)?
+  assert n+m == h.end
+  let body = BodyReader.new(h.framing,2)
+  let out = [0u8;2]
+  let pos = h.end
+  let written = 0u64
+  while !body.done() {
+   let (used,count) = body.feed(wire[pos..pos+1],mut out[written..2],false)?
+   assert used == 1
+   pos += used
+   written += count
+  }
+  assert written == 2 && std.bytes.eq(out,b"hi")
+  assert std.bytes.eq(wire[pos..wire.len()],b"NEXT")
+ }
+}

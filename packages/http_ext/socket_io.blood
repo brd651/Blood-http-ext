@@ -1,0 +1,28 @@
+namespace blood_http_ext
+
+/// Read at most the provided capacity. Zero indicates stream EOF.
+pub fn read(socket: Socket, mut out: [u8], deadline: u64) -> u64 needs { Linux, std.Unsafe } fails { Error } {
+ if out.len() == 0 { return 0 }
+ loop {
+  ready(socket,1,deadline)?
+  let n = Linux.recvfrom(socket.fd,mut out,out.len(),0,0,0)
+  if n >= 0 { return n.to_u64() }
+  let e = errno()
+  if e != 4 && e != 11 { fail Error.Os { code: e } }
+ }
+ 0
+}
+/// On error the peer may have received a prefix. Discard the connection.
+pub fn write_all(socket: Socket, data: [u8], deadline: u64) needs { Linux, std.Unsafe } fails { Error } {
+ let sent = 0u64
+ while sent < data.len() {
+  ready(socket,4,deadline)?
+  let n = Linux.sendto(socket.fd,data[sent..data.len()],data.len()-sent,0x4000,0,0)
+  if n == 0 { fail Error.Closed }
+  if n > 0 { sent += n.to_u64() }
+  else {
+   let e = errno()
+   if e != 4 && e != 11 { fail Error.Os { code: e } }
+  }
+ }
+}

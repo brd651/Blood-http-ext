@@ -1,4 +1,4 @@
-namespace blood_http_tls
+namespace blood_http_ext_tls
 
 test "secure pool rejects stale and repeated zero ttl admission" {
  provide { std.sys.Net.Live } {

@@ -1,0 +1,147 @@
+namespace blood_http_ext
+
+pub linear struct Checkout {
+ priv socket: Socket, priv serial: u64, priv generation: u64, priv owner: u64,
+ priv notify: i32, priv word: u64,
+}
+/// Detached checkouts signal the pool through an eventfd. Each
+/// checkout owns a duplicate, so it can outlive the pool safely.
+priv fn reap(mut p: OriginPool) needs { Linux, std.Unsafe } {
+ if p.notify < 0 { return }
+ let n = Linux.call(0,p.notify.to_u64(),p.scratch,8,0,0,0)
+ if n == 8 {
+  let released = std.ffi.Ptr.from_raw<u64>(p.scratch).read()
+  p.active -= std.num.min(p.active,released)
+ }
+}
+priv fn checkout_make(mut p: OriginPool, move socket: Socket) -> Checkout
+ needs { Linux, std.Unsafe } fails { Error } {
+ if p.notify < 0 {
+  let fd = Linux.call(290,0,0x80800,0,0,0,0)
+  if fd < 0 { let _ = try close(move socket); fail os_error() }
+  let scratch = Linux.alloc(1,8)
+  if scratch == 0 {
+   let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0)
+   let _ = try close(move socket)
+   fail Error.Os { code: 12 }
+  }
+  p.notify = fd.to_i32()
+  p.scratch = scratch
+ }
+ let duplicate = Linux.call(72,p.notify.to_u64(),1030,0,0,0,0)
+ if duplicate < 0 { let e = os_error(); let _ = try close(move socket); fail e }
+ let word = Linux.alloc(1,8)
+ if word == 0 {
+  let _ = Linux.call(3,duplicate.to_u64(),0,0,0,0,0)
+  let _ = try close(move socket)
+  fail Error.Os { code: 12 }
+ }
+ std.ffi.MutPtr.from_raw<u64>(word).write(1)
+ p.active += 1
+ Checkout { socket, serial: p.serial, generation: p.generation, owner: p.owner,
+  notify: duplicate.to_i32(), word }
+}
+priv fn notification_close(fd: i32, word: u64, signal: bool) needs { Linux, std.Unsafe } {
+ if signal {
+  loop {
+   let n = Linux.call(1,fd.to_u64(),word,8,0,0,0)
+   if n >= 0 || errno() != 4 { break }
+  }
+ }
+ let _ = Linux.call(3,fd.to_u64(),0,0,0,0,0)
+ Linux.free(word)
+}
+pub fn OriginPool.acquire(mut p: OriginPool, deadline: u64) -> Checkout
+ needs { Linux, std.Unsafe } fails { Error } {
+ let now = std.perf.now_ns()
+ reap(mut p)
+ if std.tasks.scope_cancelled() { fail Error.Cancelled }
+ if now >= deadline || now >= p.expires { fail Error.Timeout }
+ if p.active >= p.active_limit { fail Error.Busy }
+ if p.once {
+  if p.used_once { fail Error.Closed }
+  p.used_once = true
+ }
+ for i in 0..p.idle.len() {
+  let slot = p.idle[i]
+  if slot.fd < 0 { continue }
+  p.idle[i].fd = -1
+  if slot.generation == p.generation && now < slot.expires {
+   return checkout_make(mut p,move Socket { fd: slot.fd })?
+  }
+  let _ = try close(move Socket { fd: slot.fd })
+ }
+ let idle = 0u64
+ for slot in p.idle { if slot.fd >= 0 { idle += 1 } }
+ if p.active >= p.total_limit || idle >= p.total_limit-p.active { fail Error.Busy }
+ let last = Error.Closed
+ for i in 0..p.addresses.len() {
+  let now = std.perf.now_ns()
+  if now >= deadline { fail Error.Timeout }
+  if std.tasks.scope_cancelled() { fail Error.Cancelled }
+  let slice = std.num.min(250000000u64,std.num.max(1u64,(deadline-now)/(p.addresses.len()-i)))
+  let until = if i+1 < p.addresses.len() { now+slice } else { deadline }
+  match try connect(p.addresses[i],until) {
+   .Ok(socket) => {
+    return checkout_make(mut p,move socket)?
+   },
+   .Err(e) => { last = e },
+  }
+ }
+ fail last
+}
+/// Transfer ownership out of the pool, for example after an upgrade.
+pub fn Checkout.detach(move c: Checkout) -> Socket needs { Linux, std.Unsafe } {
+ let Checkout { socket, notify, word, .. } = move c
+ notification_close(notify,word,true)
+ move socket
+}
+/// Prefer this when detaching through the pool owner. Accounting is
+/// immediately reconciled without waiting for the next pool operation.
+pub fn OriginPool.detach(mut p: OriginPool, move c: Checkout) -> Socket
+ needs { Linux, std.Unsafe } {
+ let Checkout { socket, owner, notify, word, .. } = move c
+ notification_close(notify,word,owner != p.owner)
+ if owner == p.owner && p.active > 0 { p.active -= 1 }
+ move socket
+}
+pub fn Checkout.receive(c: Checkout, mut out: [u8], deadline: u64) -> u64
+ needs { Linux, std.Unsafe } fails { Error } {
+ read(c.socket,mut out,deadline)?
+}
+pub fn Checkout.send(c: Checkout, data: [u8], deadline: u64)
+ needs { Linux, std.Unsafe } fails { Error } {
+ write_all(c.socket,data,deadline)?
+}
+pub fn close_checkout(move c: Checkout) needs { Linux, std.Unsafe } {
+ let Checkout { socket, notify, word, .. } = move c
+ notification_close(notify,word,true)
+ let _ = try close(move socket)
+}
+pub fn OriginPool.discard(mut p: OriginPool, move c: Checkout) needs { Linux, std.Unsafe } {
+ p.release(move c,false)
+}
+pub fn OriginPool.release(mut p: OriginPool, move c: Checkout, reusable: bool)
+ needs { Linux, std.Unsafe } {
+ let Checkout { socket, serial, generation, owner, notify, word } = move c
+ notification_close(notify,word,owner != p.owner)
+ if owner != p.owner { let _ = try close(move socket); return }
+ if p.active > 0 { p.active -= 1 }
+ let now = std.perf.now_ns()
+ if !reusable || p.once || serial != p.serial || generation != p.generation ||
+    now >= p.expires || p.idle_ns == 0 {
+  let _ = try close(move socket)
+  return
+ }
+ let expires = if now > std.u64.MAX-p.idle_ns { std.u64.MAX } else { now+p.idle_ns }
+ for i in 0..p.idle.len() {
+  if p.idle[i].fd < 0 {
+   let Socket { fd } = move socket
+   p.idle[i] = OriginIdle { fd, generation, expires }
+   return
+  }
+ }
+ if p.idle.len() >= p.capacity { let _ = try close(move socket); return }
+ let Socket { fd } = move socket
+ p.idle.push(OriginIdle { fd, generation, expires })
+}

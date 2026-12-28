@@ -1,0 +1,31 @@
+namespace blood_http_ext
+
+test "fragmented text permits interleaved ping and close" {
+ let state = WsState.new()
+ let start = Frame { fin: false, opcode: 1, len: 1, consumed: 0 }
+ let ping = Frame { fin: true, opcode: 9, len: 1, consumed: 0 }
+ let end = Frame { fin: true, opcode: 0, len: 2, consumed: 0 }
+ let close = Frame { fin: true, opcode: 8, len: 0, consumed: 0 }
+ state.consume(start,[0xe2u8])?
+ state.consume(ping,b"x")?
+ state.consume(end,[0x82u8,0xac])?
+ state.consume(close,[])?
+ assert (try state.consume(ping,b"x")).is_err()
+}
+
+test "fragmented scalar crosses four frames and invalid or incomplete tails fail" {
+ let first = Frame { fin: false, opcode: 1, len: 1, consumed: 0 }
+ let next = Frame { fin: false, opcode: 0, len: 1, consumed: 0 }
+ let last = Frame { fin: true, opcode: 0, len: 1, consumed: 0 }
+ let state = WsState.new()
+ state.consume(first,[0xf0u8])?
+ state.consume(next,[0x9fu8])?
+ state.consume(next,[0x8cu8])?
+ state.consume(last,[0x8du8])?
+ let short = WsState.new()
+ short.consume(first,[0xe2u8])?
+ assert (try short.consume(last,[0x82u8])) is .Err(.Protocol)
+ let surrogate = WsState.new()
+ surrogate.consume(first,[0xedu8])?
+ assert (try surrogate.consume(next,[0xa0u8])) is .Err(.Protocol)
+}

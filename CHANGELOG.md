@@ -1,5 +1,13 @@
 # Blood-http
 
+## 2.0.0
+
+Breaking: use `blood_http_ext` from `packages/http_ext` and the renamed optional adapters. The project directory is `blood-http-ext`.
+
+Replace `ConnectionPool` with `OriginPool`. Supply the authority, idle timeout, addresses, expiry and DNS generation. Keep a `RequestProgress` per exchange. Use `encode_chunk` for a buffered chunk and `std.sys.Random` for client masks. The two chunk decoding paths now share one parser.
+
+See [feature contracts and migration](docs/features.md) for the new boundaries.
+
 ## 1.3.0
 
 Validate request authority and target forms. Centralize body and tunnel

@@ -1,0 +1,16 @@
+namespace blood_http_ext
+
+test "group capacity is reserved and released" {
+ provide { Linux, std.Unsafe } {
+  let group = PoolGroup.new(2)?
+  let p = GroupedPool.new(mut group,b"local",2,1,100)?
+  match try GroupedPool.new(mut group,b"other",1,1,100) {
+   .Ok(other) => { GroupedPool.close(move other,mut group); assert false },
+   .Err(.Busy) => (),
+   .Err(_) => { assert false },
+  }
+  assert group.reserved() == 2
+  GroupedPool.close(move p,mut group)
+  assert group.reserved() == 0
+ }
+}

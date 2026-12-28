@@ -1,0 +1,58 @@
+namespace blood_http_ext
+
+/// Borrow the descriptor only while the socket is owned and open.
+pub fn Socket.fd(s: Socket) -> i32 { s.fd }
+/// Transfer ownership to a driver which stores raw descriptors.
+pub fn into_fd(move s: Socket) -> i32 {
+ let Socket { fd } = move s
+ fd
+}
+/// Borrow a socket view. The descriptor owner must keep it open and must
+/// never close the returned view independently.
+pub fn socket_view(fd: i32) -> Socket needs { std.Unsafe } { Socket { fd } }
+
+/// Nonblocking operations return None for would-block. Some(0) is EOF.
+pub fn try_read(s: Socket, mut out: [u8]) -> Option<u64>
+ needs { Linux, std.Unsafe } fails { Error } {
+ try_read_fd(s.fd,mut out)?
+}
+pub fn try_read_fd(fd: i32, mut out: [u8]) -> Option<u64>
+ needs { Linux, std.Unsafe } fails { Error } {
+ if out.len() == 0 { fail Error.Invalid }
+ loop {
+  let n = Linux.recvfrom(fd,mut out,out.len(),0,0,0)
+  if n >= 0 { return .Some(n.to_u64()) }
+  let e = errno()
+  if e == 11 { return .None }
+  if e != 4 { fail Error.Os { code: e } }
+ }
+ .None
+}
+pub fn try_write(s: Socket, data: [u8]) -> Option<u64>
+ needs { Linux, std.Unsafe } fails { Error } {
+ try_write_fd(s.fd,data)?
+}
+pub fn try_write_fd(fd: i32, data: [u8]) -> Option<u64>
+ needs { Linux, std.Unsafe } fails { Error } {
+ if data.len() == 0 { fail Error.Invalid }
+ loop {
+  let n = Linux.sendto(fd,data,data.len(),0x4000,0,0)
+  if n > 0 { return .Some(n.to_u64()) }
+  if n == 0 { fail Error.Closed }
+  let e = errno()
+  if e == 11 { return .None }
+  if e != 4 { fail Error.Os { code: e } }
+ }
+ .None
+}
+pub fn try_accept(listener: Socket) -> Option<Socket>
+ needs { Linux, std.Unsafe } fails { Error } {
+ loop {
+  let fd = Linux.call(288,listener.fd.to_u64(),0,0,0x80800,0,0)
+  if fd >= 0 { return .Some(owned(fd)?) }
+  let e = errno()
+  if e == 11 { return .None }
+  if e != 4 { fail Error.Os { code: e } }
+ }
+ .None
+}

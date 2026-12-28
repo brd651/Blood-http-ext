@@ -10,7 +10,7 @@ import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
-DNS = Path(os.environ.get("DNS", ROOT.parent / "blood-dns")).resolve()
+DNS = Path(os.environ.get("DNS", ROOT.parent / "blood-dns-ext")).resolve()
 RUNTIME = Path(os.environ.get("RUNTIME", ROOT.parent / "blood-runtime")).resolve()
 queries = []
 errors = []
@@ -69,24 +69,24 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM)
     threading.Thread(target=rotated.serve_forever, daemon=True).start()
     root = Path(tmp)
     for src, dest in [
-        (ROOT / "packages/http", "blood-http/packages/http"),
-        (ROOT / "adapters/dns", "blood-http/adapters/dns"),
-        (ROOT / "adapters/runtime", "blood-http/adapters/runtime"),
-        (DNS / "packages/dns", "blood-dns/packages/dns"),
+        (ROOT / "packages/http_ext", "blood-http-ext/packages/http_ext"),
+        (ROOT / "adapters/dns", "blood-http-ext/adapters/dns"),
+        (ROOT / "adapters/runtime", "blood-http-ext/adapters/runtime"),
+        (DNS / "packages/dns_ext", "blood-dns-ext/packages/dns_ext"),
         (RUNTIME / "packages", "blood-runtime/packages"),
     ]:
         shutil.copytree(src, root / dest)
-    paths = ["blood-http/packages/http", "blood-http/adapters/dns", "blood-http/adapters/runtime",
-             "blood-dns/packages/dns", "blood-runtime/packages/events", "blood-runtime/packages/resources",
+    paths = ["blood-http-ext/packages/http_ext", "blood-http-ext/adapters/dns", "blood-http-ext/adapters/runtime",
+             "blood-dns-ext/packages/dns_ext", "blood-runtime/packages/events", "blood-runtime/packages/resources",
              "blood-runtime/packages/system", "consumer"]
     members = ", ".join('"' + p + '"' for p in paths)
     (root / "workspace.blood").write_text('Workspace { members: [' + members + '], toolchain: "0.0.25" }\n')
     consumer = root / "consumer"
     consumer.mkdir()
-    deps = [("blood_http", paths[0]), ("blood_http_dns", paths[1]), ("blood_http_runtime", paths[2]),
-            ("blood_dns", paths[3]), ("brt_events", paths[4]), ("brt_resources", paths[5])]
+    deps = [("blood_http_ext", paths[0]), ("blood_http_ext_dns", paths[1]), ("blood_http_ext_runtime", paths[2]),
+            ("blood_dns_ext", paths[3]), ("brt_events", paths[4]), ("brt_resources", paths[5])]
     entries = ", ".join('Dep { name: "' + name + '", source: .Path { path: "../' + path + '" }, allow_ffi: true }' for name, path in deps)
-    (consumer / "package.blood").write_text('Package { name: "monitor_consumer", ffi: Ffi {}, deps: [' + entries + '] }\n')
+    (consumer / "package.blood").write_text('Package { name: "monitor_consumer", test_caps: [.Random], ffi: Ffi {}, deps: [' + entries + '] }\n')
     source = (ROOT / "tests/monitor_consumer.blood").read_text()
     source = source.replace("DNS_PORT", str(udp.getsockname()[1])).replace("HTTP_PORT", str(http.server_address[1]))
     source = source.replace("AUTHORITY", "example.test:" + str(http.server_address[1]))

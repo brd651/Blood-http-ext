@@ -1,0 +1,59 @@
+namespace blood_http_ext
+
+test "incremental chunk decoding preserves next message" {
+ let r = BodyReader.new(.Chunked,10)
+ let wire = b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nNEXT"
+ let output = [0u8;6]
+ let pos = 0u64
+ let written = 0u64
+ while !r.done() {
+  let (n,m) = r.feed(wire[pos..pos+1],mut output[written..written+1],false)?
+  assert n == 1
+  pos += n; written += m
+ }
+ assert written == 5 && std.bytes.eq(output[0..5],b"abcde")
+ assert std.bytes.eq(wire[pos..wire.len()],b"NEXT")
+}
+test "stream rejects excessive and truncated bodies" {
+ let r = BodyReader.new(.Fixed { len: 3 },2)
+ let out = [0u8;3]
+ assert (try r.feed(b"abc",mut out,true)).is_err()
+ let s = BodyReader.new(.Chunked,100)
+ assert (try s.feed(b"1\r\nx",mut out,true)).is_err()
+}
+test "stream 64 MiB through reusable 64 KiB buffers" {
+ let input = [0x5au8;65536]
+ let output = [0u8;65536]
+ let r = BodyReader.new(.Fixed { len: 67108864 },67108864)
+ for _ in 0..1024 {
+  let (n,m) = r.feed(input,mut output,false)?
+  assert n == 65536 && m == 65536
+  assert output[0] == 0x5a && output[65535] == 0x5a
+ }
+ assert r.done() && r.total() == 67108864
+}
+test "incremental chunk extensions and trailers" {
+ let r = BodyReader.new(.Chunked,20)
+ let out = [0u8;20]
+ let wire = b"2;foo=bar\r\nhi\r\n0\r\nX-Test: yes\r\n\r\n"
+ let (n,m) = r.feed(wire,mut out,true)?
+ assert n == wire.len() && m == 2 && r.done()
+ assert std.bytes.eq(out[0..2],b"hi")
+}
+
+test "large streamed headers preserve the original buffered limits" {
+ let wire = [0u8;256]
+ let saved = [0u8;256]
+ let size = 67108864u64
+ let n = stream_request_head(mut wire,b"POST",b"/",b"local",size)?
+ assert (try parse_head(wire[0..n],false)) is .Err(.TooLarge)
+ let r = HeadReader.new()
+ assert r.feed(wire[0..n],mut saved)? == n
+ let h = r.finish(saved,false)?
+ assert h.framing is .Fixed { len: 67108864 }
+ let m = stream_response_head(mut wire,200,b"OK",size)?
+ let reply = parse_head(wire[0..m],true)?
+ assert reply.framing is .Fixed { len: 67108864 }
+ assert (try response_head(mut wire,200,b"OK",size)).is_err()
+ assert (try request_head(mut wire,b"POST",b"/",b"local",size)).is_err()
+}

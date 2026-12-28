@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: blood-http
+          path: blood-http-ext
           persist-credentials: false
       - name: Fetch the pinned SHA-256 runtime
         run: |
@@ -29,9 +29,9 @@ jobs:
           test "$(git -C blood-runtime rev-parse HEAD)" = "$revision"
       - uses: actions/checkout@v4
         with:
-          repository: brd651/Blood-dns
-          ref: v1.3.0
-          path: blood-dns
+          repository: brd651/Blood-dns-ext
+          ref: v2.0.0
+          path: blood-dns-ext
           persist-credentials: false
       - name: Install pinned Linux compiler and test peers
         run: |
@@ -45,12 +45,12 @@ jobs:
           echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
       - name: Qualify source, static executable and optional adapters
         run: |
-          PATH="/usr/bin:$PATH" make -C blood-http qualify
-          cd blood-http/.work/dist
-          sha256sum -c *-1.3.0-SHA256SUMS
+          PATH="/usr/bin:$PATH" make -C blood-http-ext qualify
+          cd blood-http-ext/.work/dist
+          sha256sum -c *-2.0.0-SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: blood-http-linux-x86_64
-          path: blood-http/.work/dist/*
+          name: blood-http-ext-linux-x86_64
+          path: blood-http-ext/.work/dist/*
           include-hidden-files: true
           if-no-files-found: error

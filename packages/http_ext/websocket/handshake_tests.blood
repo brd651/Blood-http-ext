@@ -1,0 +1,19 @@
+namespace blood_http_ext
+
+test "WebSocket rejects unoffered extensions and subprotocols" {
+ let key = b"dGhlIHNhbXBsZSBub25jZQ=="
+ let plain = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+ assert websocket_response(plain,parse_head(plain,true)?,key)?
+ let extension = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+ let protocol = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+ assert (try websocket_response(extension,parse_head(extension,true)?,key)).is_err()
+ assert (try websocket_response(protocol,parse_head(protocol,true)?,key)).is_err()
+}
+
+test "handshake decoders reject noncanonical padding and short output" {
+ let accepted = [0u8;28]
+ let out = [0u8;256]
+ assert (try websocket_accept(b"dGhlIHNhbXBsZSBub25jZR==",mut accepted)) is .Err(.Protocol)
+ assert (try websocket_accept(b"dGhlIHNhbXBsZSBub25jZQ==",mut accepted[0..27])) is .Err(.NoSpace)
+ assert (try websocket_response_head(mut out,b"s3pPLMBiTxaQ9kYGzzhZRbK+xOp=")) is .Err(.Invalid)
+}

@@ -1,0 +1,12 @@
+namespace blood_http_ext
+
+test "bounded redirects and wait queue cancellation" {
+ let policy = RedirectPolicy.new(1,true,100)?
+ let decision = policy.decide(302,b"GET",b"one.test",b"two.test",true,1)?
+ assert decision.follow && decision.strip_credentials
+ assert !policy.decide(302,b"GET",b"two.test",b"one.test",true,2)?.follow
+ let queue = PoolWaitQueue.new(1)?
+ let t = queue.enqueue(50,0)?
+ assert (try queue.enqueue(50,0)).is_err()
+ assert queue.cancel(t) && !queue.cancel(t)
+}

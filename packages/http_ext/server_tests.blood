@@ -1,0 +1,28 @@
+namespace blood_http_ext
+
+test "server rejects overlong bodies and expired work" {
+ let limits = StreamLimits { header_bytes: 256, body_bytes: 2, pending_bytes: 1,
+  request_ns: 100, idle_ns: 50 }
+ let s = ServerStream.new(limits,10)?
+ assert (try s.check(60)).is_err()
+ let h = [0u8;256]
+ let _ = s.feed_head(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\n",mut h)?
+ let _ = s.finish_head(h)?
+ let out = [0u8;4]
+ let (used,written) = s.feed_body(b"abc",mut out,false)?
+ assert used == 1 && written == 1
+ let (used,written) = s.feed_body(b"bc",mut out,false)?
+ assert used == 1 && written == 1
+ assert (try s.feed_body(b"c",mut out,false)).is_err()
+}
+
+test "drain cannot extend a prior deadline" {
+ let limits = StreamLimits { header_bytes: 256, body_bytes: 4, pending_bytes: 4,
+  request_ns: 100, idle_ns: 100 }
+ let s = ServerStream.new(limits,0)?
+ s.drain(20)
+ s.drain(90)
+ assert (try s.check(20)).is_err()
+ s.abort()
+ assert (try s.check(0)).is_err()
+}

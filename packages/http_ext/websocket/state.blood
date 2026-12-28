@@ -1,0 +1,53 @@
+namespace blood_http_ext
+
+/// Keep only an incomplete UTF-8 scalar between text fragments. Control frames leave it untouched.
+pub struct WsState { priv fragmented: u8, priv tail: [u8;4], priv held: u64, priv closed: bool }
+pub fn WsState.new() -> WsState { WsState { fragmented: 0, tail: [0;4], held: 0, closed: false } }
+
+priv fn text_part(mut state: WsState, data: [u8]) -> bool {
+ let at = 0u64
+ while state.held != 0 && at < data.len() {
+  state.tail[state.held] = data[at]
+  state.held += 1
+  at += 1
+  if std.bytes.utf8_safe_prefix_len(state.tail,state.held) != 0 {
+   if !std.bytes.is_valid_utf8(state.tail[0..state.held]) { return false }
+   state.held = 0
+  }
+ }
+ if at == data.len() { return true }
+ let rest = data[at..data.len()]
+ let end = std.bytes.utf8_safe_prefix_len(rest,rest.len())
+ if !std.bytes.is_valid_utf8(rest[0..end]) { return false }
+ state.held = std.slice.copy_bytes(mut state.tail,rest[end..rest.len()])
+ true
+}
+
+/// Validate frame sequencing and text after parse_frame. Discard the state on error.
+pub fn WsState.consume(mut state: WsState, frame: Frame, payload: [u8]) fails { Error } {
+ if state.closed || payload.len() != frame.len || !opcode_ok(frame.opcode) { fail Error.Protocol }
+ let op = frame.opcode
+ if op >= 8 {
+  if !frame.fin || payload.len() > 125 { fail Error.Protocol }
+  if op == 8 {
+   if payload.len() == 1 { fail Error.Protocol }
+   if payload.len() >= 2 {
+    let code = std.bytes.load_u16_be(payload,0).to_u32()
+    if !close_code(code) || !std.bytes.is_valid_utf8(payload[2..payload.len()]) { fail Error.Protocol }
+   }
+   state.closed = true
+  }
+  return
+ }
+ if op == 0 {
+  if state.fragmented == 0 { fail Error.Protocol }
+ } else {
+  if state.fragmented != 0 { fail Error.Protocol }
+  state.fragmented = op
+ }
+ if state.fragmented == 1 && !text_part(mut state,payload) { fail Error.Protocol }
+ if frame.fin {
+  if state.fragmented == 1 && state.held != 0 { fail Error.Protocol }
+  state.fragmented = 0
+ }
+}

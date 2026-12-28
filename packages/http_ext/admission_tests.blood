@@ -1,0 +1,11 @@
+namespace blood_http_ext
+
+test "server admission drains after shutdown" {
+ let gate = ServerGate.new(1)?
+ assert gate.admit()
+ assert !gate.admit()
+ gate.shutdown()
+ assert !gate.drained()
+ assert gate.finish()
+ assert gate.drained() && !gate.admit() && !gate.finish()
+}

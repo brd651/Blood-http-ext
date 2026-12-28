@@ -1,0 +1,23 @@
+namespace blood_http_ext
+
+test "external transport retains partial writes and feeds a response" {
+ let request = b"GET / HTTP/1.1\r\nHost: local\r\n\r\n"
+ let cursor = WriteCursor.new()
+ let sent = 0u64
+ while !cursor.done(request.len()) {
+  let pending = cursor.pending(request)?
+  let n = std.num.min(3,pending.len())
+  cursor.advance(n,request.len())?
+  sent += n
+ }
+ assert sent == request.len()
+ let h = HeadReader.new()
+ let storage = [0u8;128]
+ let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+ let p = h.feed(response,mut storage)?
+ let head = h.finish(storage,true)?
+ let reader = BodyReader.new(head.framing,2)
+ let out = [0u8;2]
+ let (n,m) = reader.feed(response[p..response.len()],mut out,true)?
+ assert n == 2 && m == 2 && reader.done() && std.bytes.eq(out,b"hi")
+}

@@ -50,15 +50,18 @@ test "interoperate with independent HTTP client and server" {
  provide { Linux, std.Unsafe } {
   let wire = [0u8;4096]
   let body = [0u8;7]
-  let pool = ConnectionPool.new(.V4 { ip: 0x7f000001, port: CLIENT_PORT },1)?
-  defer ConnectionPool.close(move pool)
-  let request = b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  let pool = OriginPool.new(b"localhost:CLIENT_PORT",1,30000000000)?
+  defer OriginPool.close(move pool)
+  pool.update([Address.V4 { ip: 0x7f000001, port: CLIENT_PORT }],std.perf.now_ns()+60000000000,1)?
+  let progress = RequestProgress { delivery: .NotSent, sent: 0 }
+  let request = b"GET /ok HTTP/1.1\r\nHost: localhost:CLIENT_PORT\r\n\r\n"
   for _ in 0..2 {
-   let (_,n) = pool.exchange(request,mut wire,mut body,false,std.perf.now_ns()+5000000000)?
+   let (_,n) = pool.exchange(request,mut wire,mut body,false,std.perf.now_ns()+5000000000,mut progress)?
    assert n == 7 && std.bytes.eq(body[0..n],b"checked")
   }
   let deadline = std.perf.now_ns()+20000000000
-  let socket = pool.take(deadline)?
+  let checked = pool.acquire(deadline)?
+  let socket = pool.detach(move checked)
   defer { let _ = try close(move socket) }
   let scratch = [0u8;65536]
   let buffer = [0u8;65536]
@@ -89,7 +92,7 @@ def loopback():
         with conn.makefile('rb') as stream:
             for i in range(2):
                 assert stream.readline(1024) == b"GET /ok HTTP/1.1\r\n"
-                assert stream.readline(1024) == b"Host: localhost\r\n"
+                assert stream.readline(1024) == f"Host: localhost:{client_port}\r\n".encode()
                 assert stream.readline(1024) == b"\r\n"
                 conn.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\n")
                 conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -98,7 +101,7 @@ def loopback():
                     time.sleep(.002)
             for length in (67108864, 32):
                 assert stream.readline(1024) == b"GET /ok HTTP/1.1\r\n"
-                assert stream.readline(1024) == b"Host: localhost\r\n"
+                assert stream.readline(1024) == f"Host: localhost:{client_port}\r\n".encode()
                 assert stream.readline(1024) == b"\r\n"
                 conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode())
                 block = b"Z" * min(length, 65536)
@@ -128,7 +131,7 @@ done = threading.Event()
 peer = threading.Thread(target=loopback, daemon=True)
 peer.start()
 try:
-    run_fixtures(source, "blood_http")
+    run_fixtures(source, "blood_http_ext")
     if not done.wait(6):
         raise SystemExit("Independent HTTP peer did not complete")
 finally:

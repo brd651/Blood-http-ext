@@ -1,42 +1,42 @@
-namespace blood_integration
+namespace blood_ext_integration
 
 // The small fixture carries immutable segments in the same transaction as
 // its generation pointer. Real recordings keep large files outside the index.
-priv fn archive() -> [u8;36] needs { blood_storage.Native, std.test.Asserts }
- fails { blood_storage.Error, blood_capture.Error, blood_compression.StreamError,
-         blood_recording_index.IndexError, blood_crypto.CryptoError } {
+priv fn archive() -> [u8;36] needs { blood_storage_ext.Native, std.test.Asserts }
+ fails { blood_storage_ext.Error, blood_capture_ext.Error, blood_compression_ext.StreamError,
+         blood_compression_ext_index.IndexError, blood_crypto_ext.CryptoError } {
  let bytes = [0u8;512]
- let h = blood_capture.ng_header(mut bytes,1,65535)?
+ let h = blood_capture_ext.ng_header(mut bytes,1,65535)?
  let payload = [0u8;64]
  payload[12] = 8
  payload[14] = 0x45
- let n = blood_capture.ng_packet(mut bytes[h..512],123456789,80,payload)?
- let reader = blood_capture.NgReader.new()
+ let n = blood_capture_ext.ng_packet(mut bytes[h..512],123456789,80,payload)?
+ let reader = blood_capture_ext.NgReader.new()
  let split = reader.block_size(bytes[0..h])?
  assert reader.next(bytes[0..split])? is .Section
  assert reader.next(bytes[split..h])? is .Interface { .. }
  let .Packet { packet } = reader.next(bytes[h..h+n])? else { assert false; return [0u8;36] }
  let meta = packet.meta()
  assert meta.truncated() && meta.time.ticks == 123456789 && meta.time.ticks_per_second == 1000000000
- let counts = blood_capture.PacketCounts.new()
- let batch = blood_capture.PacketBatch.new(64,1)?
+ let counts = blood_capture_ext.PacketCounts.new()
+ let batch = blood_capture_ext.PacketBatch.new(64,1)?
  counts.admit(batch.push(meta,payload))
  counts.admit(batch.push(meta,payload))
  assert counts.accepted == 1 && counts.rejected == 1
 
  let compressed = [0u8;1024]
- let enc = blood_compression.Encoder.new()
+ let enc = blood_compression_ext.Encoder.new()
  let first = enc.step(bytes[0..h],mut compressed,true)?
- let second = blood_compression.Encoder.new()
+ let second = blood_compression_ext.Encoder.new()
  let last = second.step(bytes[h..h+n],mut compressed[first.produced..1024],true)?
  assert first.status is .Done && last.status is .Done
  let size = first.produced+last.produced
- let index = blood_recording_index.Index.new(7)
+ let index = blood_compression_ext_index.Index.new(7)
  assert index.append(first.produced,h) && index.append(last.produced,n)
  let offsets = [0u8;128]
  let used = index.encode(mut offsets)?
  let digest = [0u8;32]
- let hasher = blood_crypto.DigestState.new(.Sha256)
+ let hasher = blood_crypto_ext.DigestState.new(.Sha256)
  hasher.update(bytes[0..h])
  hasher.update(bytes[h..h+n])
  hasher.finish(mut digest)?
@@ -44,58 +44,58 @@ priv fn archive() -> [u8;36] needs { blood_storage.Native, std.test.Asserts }
  let log = c"combined.log"
  let copy = c"combined.checkpoint"
  let restore = c"combined.restore"
- let db = blood_storage.create(log)?
- defer { let _ = try blood_storage.remove(log) }
- let write = blood_storage.Batch.new()
+ let db = blood_storage_ext.create(log)?
+ defer { let _ = try blood_storage_ext.remove(log) }
+ let write = blood_storage_ext.Batch.new()
  assert write.put(b"7/segments",compressed[0..size]) && write.put(b"7/index",offsets[0..used])
  assert write.put(b"7/digest",digest) && write.put(b"active",b"7")
- let committed = try blood_storage.commit(mut db,write)
- let copied = try blood_storage.checkpoint(db,copy)
- blood_storage.close(move db)?
+ let committed = try blood_storage_ext.commit(mut db,write)
+ let copied = try blood_storage_ext.checkpoint(db,copy)
+ blood_storage_ext.close(move db)?
  assert committed.is_ok() && copied.is_ok()
- defer { let _ = try blood_storage.remove(copy) }
+ defer { let _ = try blood_storage_ext.remove(copy) }
  assert counts.complete(true)
- blood_storage.restore(copy,restore)?
- defer { let _ = try blood_storage.remove(restore) }
+ blood_storage_ext.restore(copy,restore)?
+ defer { let _ = try blood_storage_ext.remove(restore) }
  // Model an interrupted attempt to publish generation 8. The next
  // frame contains only a header prefix. Verify must leave it intact.
- let before = blood_storage.verify(restore)?
+ let before = blood_storage_ext.verify(restore)?
  assert !before.incomplete_tail
- let fd = blood_storage.Native.open(257,-100,restore,0x80002,0).to_i32()
+ let fd = blood_storage_ext.Native.open(257,-100,restore,0x80002,0).to_i32()
  assert fd >= 0
  let torn = [0x42u8,0x53,0x54,0x31,32,0,0,0,2]
- let appended = blood_storage.Native.write(18,fd,torn,9,before.bytes.to_i64())
- let synced = blood_storage.Native.sync(74,fd)
- let closed = blood_storage.Native.close(3,fd)
+ let appended = blood_storage_ext.Native.write(18,fd,torn,9,before.bytes.to_i64())
+ let synced = blood_storage_ext.Native.sync(74,fd)
+ let closed = blood_storage_ext.Native.close(3,fd)
  assert appended == 9 && synced == 0 && closed == 0
- let interrupted = blood_storage.verify(restore)?
+ let interrupted = blood_storage_ext.verify(restore)?
  assert interrupted.incomplete_tail && interrupted.bytes == before.bytes
- let reopened = blood_storage.open(restore)?
- let stats = blood_storage.recovery_stats(reopened)
+ let reopened = blood_storage_ext.open(restore)?
+ let stats = blood_storage_ext.recovery_stats(reopened)
  let recovered = [0u8;1024]
  let table = [0u8;128]
  let expected = [0u8;32]
  let generation = [0u8;1]
- let gen = try blood_storage.get(reopened,b"active",mut generation)
- let a = try blood_storage.get(reopened,b"7/segments",mut recovered)
- let b = try blood_storage.get(reopened,b"7/index",mut table)
- let c = try blood_storage.get(reopened,b"7/digest",mut expected)
- blood_storage.close(move reopened)?
+ let gen = try blood_storage_ext.get(reopened,b"active",mut generation)
+ let a = try blood_storage_ext.get(reopened,b"7/segments",mut recovered)
+ let b = try blood_storage_ext.get(reopened,b"7/index",mut table)
+ let c = try blood_storage_ext.get(reopened,b"7/digest",mut expected)
+ blood_storage_ext.close(move reopened)?
  assert stats.recovered_tail && stats.valid_bytes == before.bytes
- assert !blood_storage.verify(restore)?.incomplete_tail
+ assert !blood_storage_ext.verify(restore)?.incomplete_tail
  assert gen is .Ok(.Some(1)) && generation[0] == 55
  assert a is .Ok(.Some(_)) && b is .Ok(.Some(_)) && c is .Ok(.Some(32))
- let idx = blood_recording_index.Index.decode(table[0..used],7,size)?
- assert (try blood_recording_index.Index.decode(table[0..used],8,size)).is_err()
+ let idx = blood_compression_ext_index.Index.decode(table[0..used],7,size)?
+ assert (try blood_compression_ext_index.Index.decode(table[0..used],8,size)).is_err()
  let result = [0u8;512]
- assert blood_recording_index.seek_segment(recovered[0..size],idx,7,h,mut result[h..512],n)? == n
- assert blood_recording_index.seek_segment(recovered[0..size],idx,7,0,mut result[0..h],h)? == h
+ assert blood_compression_ext_index.seek_segment(recovered[0..size],idx,7,h,mut result[h..512],n)? == n
+ assert blood_compression_ext_index.seek_segment(recovered[0..size],idx,7,0,mut result[0..h],h)? == h
  assert std.bytes.eq(bytes[0..h+n],result[0..h+n])
  let verified = [0u8;32]
- blood_crypto.digest(.Sha256,result[0..h+n],mut verified)?
+ blood_crypto_ext.digest(.Sha256,result[0..h+n],mut verified)?
  assert std.bytes.eq(verified,expected) && std.bytes.eq(digest,expected)
  recovered[size-1] ^= 1
- assert (try blood_recording_index.seek_segment(recovered[0..size],idx,7,h,mut result,n)).is_err()
+ assert (try blood_compression_ext_index.seek_segment(recovered[0..size],idx,7,h,mut result,n)).is_err()
  let summary = [0u8;36]
  summary[0] = 7
  summary[1] = counts.written.to_u8()

@@ -1,0 +1,51 @@
+namespace blood_http_ext
+
+pub struct WsSession {
+ priv inbound: WsState, priv outbound: WsState, priv client: bool,
+ priv sent_close: bool, priv received_close: bool, priv maximum: u64,
+ priv in_bytes: u64, priv out_bytes: u64,
+}
+pub fn WsSession.new(client: bool, maximum: u64) -> WsSession {
+ WsSession { inbound: WsState.new(), outbound: WsState.new(), client, maximum,
+             sent_close: false, received_close: false, in_bytes: 0, out_bytes: 0 }
+}
+pub fn WsSession.receive(mut session: WsSession, wire: [u8], mut out: [u8]) -> Frame fails { Error } {
+ if session.received_close { fail Error.Closed }
+ let frame = parse_frame(wire,mut out,!session.client)?
+ if frame.opcode < 8 {
+  if session.in_bytes > session.maximum || frame.len > session.maximum-session.in_bytes { fail Error.TooLarge }
+  session.in_bytes += frame.len
+ }
+ session.inbound.consume(frame,out[0..frame.len])?
+ if frame.opcode == 8 { session.received_close = true }
+ if frame.fin && frame.opcode < 8 { session.in_bytes = 0 }
+ frame
+}
+pub fn WsSession.send(mut session: WsSession, data: [u8], opcode: u8, fin: bool, mask: Option<u32>, mut out: [u8])
+ -> u64 fails { Error } {
+ if session.sent_close || session.client != mask.is_some() { fail Error.Protocol }
+ if session.received_close && opcode != 8 { fail Error.Closed }
+ if opcode < 8 && (session.out_bytes > session.maximum || data.len() > session.maximum-session.out_bytes) { fail Error.TooLarge }
+ let n = encode_frame(mut out,data,opcode,fin,mask)?
+ let frame = Frame { fin, opcode, len: data.len(), consumed: n }
+ session.outbound.consume(frame,data)?
+ if opcode < 8 { session.out_bytes += data.len() }
+ if fin && opcode < 8 { session.out_bytes = 0 }
+ if opcode == 8 { session.sent_close = true }
+ n
+}
+pub fn WsSession.closed(session: WsSession) -> bool { session.sent_close && session.received_close }
+
+
+/// Reply to a received ping with its exact payload. Supply a fresh mask on
+/// clients. The caller sends the encoded bytes through its transport.
+pub fn WsSession.pong(mut session: WsSession, payload: [u8], mask: Option<u32>, mut out: [u8])
+ -> u64 fails { Error } {
+ session.send(payload,10,true,mask,mut out)?
+}
+/// Reply to a received close. The caller selects the close payload.
+pub fn WsSession.close_reply(mut session: WsSession, payload: [u8], mask: Option<u32>, mut out: [u8])
+ -> u64 fails { Error } {
+ if !session.received_close { fail Error.Protocol }
+ session.send(payload,8,true,mask,mut out)?
+}

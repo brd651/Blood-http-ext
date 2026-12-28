@@ -1,0 +1,93 @@
+namespace blood_http_ext
+
+pub enum Error { Incomplete, Invalid, TooLarge, NoSpace, Protocol, Timeout, Closed, Busy, Cancelled, Os { code: i32 } }
+
+@derive(Copy)
+pub struct Span { pub start: u64, pub len: u64 }
+@derive(Copy)
+pub enum Framing { Empty, Fixed { len: u64 }, Chunked, UntilClose }
+@derive(Copy)
+pub struct Head {
+ pub first: Span, pub second: Span, pub third: Span,
+ pub headers_start: u64, pub end: u64, pub framing: Framing,
+}
+pub const MAX_HEAD: u64 = 32768
+pub const MAX_HEADERS: u64 = 100
+pub const MAX_BODY: u64 = 1048576
+
+/// Parse one complete header section. Bytes after end belong to the body or next message.
+pub fn parse_head(data: [u8], response: bool) -> Head fails { Error } {
+ parse_head_limit(data,response,MAX_BODY)?
+}
+priv fn parse_head_limit(data: [u8], response: bool, request_limit: u64) -> Head fails { Error } {
+ let line = line_end(data,0)?
+ let a = 0u64
+ while a < line && data[a] != 32 {
+  if !token(data[a]) && !(response && data[a] == 47) { fail Error.Invalid }
+  a += 1
+ }
+ if a == 0 || a == line { fail Error.Invalid }
+ let b = a+1
+ let c = b
+ while c < line && data[c] != 32 {
+  if data[c] < 33 || data[c] > 126 { fail Error.Invalid }
+  c += 1
+ }
+ if c == b || c == line { fail Error.Invalid }
+ let d = c+1
+ if d > line { fail Error.Invalid }
+ for i in d..line { if data[i] < 32 || data[i] > 126 { fail Error.Invalid } }
+ let first = Span { start: 0, len: a }
+ let second = Span { start: b, len: c-b }
+ let third = Span { start: d, len: line-d }
+ let status = 0u64
+ if response {
+  if !std.bytes.eq(view(data,first)?,b"HTTP/1.1") || second.len != 3 { fail Error.Invalid }
+  status = decimal(view(data,second)?)?
+  if status < 100 || status > 599 { fail Error.Invalid }
+ } else {
+  if !std.bytes.eq(view(data,third)?,b"HTTP/1.1") { fail Error.Invalid }
+  let _ = target_authority(view(data,first)?,view(data,second)?)?
+  for i in b..c { if data[i] == 35 || data[i] == 92 { fail Error.Invalid } }
+ }
+ let pos = line+2
+ let headers_start = pos
+ let count = 0u64
+ let length: Option<u64> = .None
+ let chunked = false
+ let host = false
+ loop {
+  let end = line_end(data,pos)?
+  if end == pos { pos += 2; break }
+  count += 1
+  if count > MAX_HEADERS { fail Error.TooLarge }
+  let (name,value) = header_parts(data,pos,end)?
+  let key = view(data,name)?
+  let val = view(data,value)?
+  if eq_ci(key,b"host") {
+   if host || val.len() == 0 { fail Error.Protocol }
+   if !valid_authority(val,false) { fail Error.Protocol }
+   host = true
+  }
+  if eq_ci(key,b"content-length") {
+   if length.is_some() { fail Error.Protocol }
+   length = .Some(decimal(val)?)
+  }
+  if eq_ci(key,b"transfer-encoding") {
+   if chunked || !eq_ci(val,b"chunked") { fail Error.Protocol }
+   chunked = true
+  }
+  pos = end+2
+ }
+ if !response && !host { fail Error.Protocol }
+ if chunked && length.is_some() { fail Error.Protocol }
+ if response && (status < 200 || status == 204) && (chunked || length.is_some()) { fail Error.Protocol }
+ if response && status == 205 && (chunked || (length is .Some(n) && n != 0)) { fail Error.Protocol }
+ let framing = if response && (status < 200 || status == 204 || status == 205 || status == 304) { Framing.Empty }
+ else if chunked { Framing.Chunked }
+ else if length is .Some(n) {
+  if !response && n > request_limit { fail Error.TooLarge }
+  Framing.Fixed { len: n }
+ } else if response { Framing.UntilClose } else { Framing.Empty }
+ Head { first, second, third, headers_start, end: pos, framing }
+}

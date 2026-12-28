@@ -1,0 +1,26 @@
+namespace blood_http_ext
+
+pub struct ServerGate { priv maximum: u64, priv active: u64, priv stopping: bool }
+pub fn ServerGate.new(maximum: u64) -> ServerGate fails { Error } {
+ if maximum == 0 || maximum > 65536 { fail Error.Invalid }
+ ServerGate { maximum, active: 0, stopping: false }
+}
+pub fn ServerGate.admit(mut gate: ServerGate) -> bool {
+ if gate.stopping || gate.active >= gate.maximum { return false }
+ gate.active += 1
+ true
+}
+pub fn ServerGate.finish(mut gate: ServerGate) -> bool {
+ if gate.active == 0 { return false }
+ gate.active -= 1
+ true
+}
+pub fn ServerGate.shutdown(mut gate: ServerGate) { gate.stopping = true }
+pub fn ServerGate.drained(gate: ServerGate) -> bool { gate.stopping && gate.active == 0 }
+pub fn ServerGate.accept(mut gate: ServerGate, listener: Socket, deadline: u64) -> Socket
+ needs { Linux, std.Unsafe } fails { Error } {
+ if gate.stopping || gate.active >= gate.maximum { fail Error.Closed }
+ let socket = accept(listener,deadline)?
+ if !gate.admit() { let _ = try close(move socket); fail Error.Closed }
+ move socket
+}

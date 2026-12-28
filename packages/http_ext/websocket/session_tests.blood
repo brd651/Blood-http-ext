@@ -1,0 +1,37 @@
+namespace blood_http_ext
+
+test "websocket close handshake and message limit" {
+ let client = WsSession.new(true,2)
+ let server = WsSession.new(false,2)
+ let wire = [0u8;64]
+ let output = [0u8;64]
+ let n = client.send(b"hi",1,true,.Some(0x12345678),mut wire)?
+ let f = server.receive(wire[0..n],mut output)?
+ assert f.len == 2 && std.bytes.eq(output[0..2],b"hi")
+ assert (try client.send(b"big",1,true,.Some(1),mut wire)).is_err()
+ let n = client.send([],8,true,.Some(2),mut wire)?
+ let _ = server.receive(wire[0..n],mut output)?
+ let n = server.send([],8,true,.None,mut wire)?
+ let _ = client.receive(wire[0..n],mut output)?
+ assert client.closed() && server.closed()
+}
+
+
+test "ping pong and close prohibit subsequent data" {
+ let client = WsSession.new(true,20)
+ let server = WsSession.new(false,20)
+ let wire = [0u8;64]
+ let out = [0u8;64]
+ let n = client.send(b"ping",9,true,.Some(0x12345678),mut wire)?
+ let f = server.receive(wire[0..n],mut out)?
+ assert f.opcode == 9
+ let n = server.pong(out[0..f.len],.None,mut wire)?
+ let f = client.receive(wire[0..n],mut out)?
+ assert f.opcode == 10 && std.bytes.eq(out[0..f.len],b"ping")
+ let n = client.send([],8,true,.Some(0x87654321),mut wire)?
+ let _ = server.receive(wire[0..n],mut out)?
+ assert (try server.send(b"x",1,true,.None,mut wire)).is_err()
+ let n = server.close_reply([],.None,mut wire)?
+ let _ = client.receive(wire[0..n],mut out)?
+ assert client.closed() && server.closed()
+}

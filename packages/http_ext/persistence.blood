@@ -1,0 +1,23 @@
+namespace blood_http_ext
+
+pub fn persistence(wire: [u8], head: Head, complete: bool) -> bool fails { Error } {
+ let conn = header(wire,head,b"connection")?
+ let closing = false
+ if conn is .Some(s) { closing = has_token(view(wire,s)?,b"close") }
+ complete && !(head.framing is .UntilClose) && !closing
+}
+
+// Validate exactly one complete request before writing it to a pooled
+// connection. An incomplete body or trailing request can desynchronize reuse.
+priv fn complete_request(request: [u8], head: Head) -> bool fails { Error } {
+ let reader = BodyReader.new(head.framing,MAX_BODY)
+ let pos = head.end
+ let scratch = [0u8;4096]
+ while !reader.done() {
+  let (n,_) = reader.feed(request[pos..request.len()],mut scratch,false)?
+  if n == 0 { fail Error.Incomplete }
+  pos += n
+ }
+ if pos != request.len() { fail Error.Protocol }
+ true
+}

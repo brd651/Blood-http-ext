@@ -1,0 +1,27 @@
+namespace blood_http_ext
+
+/// Incrementally collect a header section into caller-owned storage. Stop at
+/// CRLF CRLF and preserve any following body or pipelined bytes.
+pub struct HeadReader { priv used: u64, priv matched: u32, priv complete: bool }
+pub fn HeadReader.new() -> HeadReader { HeadReader { used: 0, matched: 0, complete: false } }
+pub fn HeadReader.feed(mut r: HeadReader, input: [u8], mut storage: [u8]) -> u64 fails { Error } {
+ if r.used > storage.len() { fail Error.Invalid }
+ let n = 0u64
+ while n < input.len() && !r.complete {
+  if r.used >= MAX_HEAD { fail Error.TooLarge }
+  if r.used >= storage.len() { fail Error.NoSpace }
+  let c = input[n]
+  storage[r.used] = c
+  r.used += 1; n += 1
+  if r.matched == 0 { r.matched = if c == 13 { 1 } else { 0 } }
+  else if r.matched == 1 { r.matched = if c == 10 { 2 } else if c == 13 { 1 } else { 0 } }
+  else if r.matched == 2 { r.matched = if c == 13 { 3 } else { 0 } }
+  else if c == 10 { r.complete = true }
+  else { r.matched = if c == 13 { 1 } else { 0 } }
+ }
+ n
+}
+pub fn HeadReader.finish(r: HeadReader, storage: [u8], response: bool) -> Head fails { Error } {
+ if !r.complete || r.used > storage.len() { fail Error.Incomplete }
+ parse_head_limit(storage[0..r.used],response,std.u64.MAX)?
+}

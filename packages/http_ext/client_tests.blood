@@ -1,0 +1,12 @@
+namespace blood_http_ext
+
+test "response modes distinguish informational and tunnel responses" {
+ let raw = b"HTTP/1.1 100 Continue\r\n\r\n"
+ let h = parse_head(raw,true)?
+ let mode = response_mode(raw,h,false,false)?
+ assert mode.interim && mode.no_body && !mode.tunnel
+ let raw = b"HTTP/1.1 200 Connected\r\n\r\n"
+ let h = parse_head(raw,true)?
+ let mode = response_mode(raw,h,false,true)?
+ assert mode.tunnel && mode.no_body
+}

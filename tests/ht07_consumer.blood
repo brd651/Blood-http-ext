@@ -1,46 +1,46 @@
 namespace ht07_consumer
 
 test "redirect policy strips cross origin credentials and bounds loops" {
- provide { blood_http.Linux, std.Unsafe } {
+ provide { blood_http_ext.Linux, std.Unsafe } {
   let until = std.perf.now_ns()+5000000000
-  let first = blood_http.connect(.V4 { ip: 0x7f000001, port: PORT_A },until)?
-  defer { let _ = try blood_http.close(move first) }
-  blood_http.write_all(first,b"GET /redirect HTTP/1.1\r\nHost: AUTH_A\r\nAuthorization: Bearer fixture\r\nCookie: session=fixture\r\n\r\n",until)?
+  let first = blood_http_ext.connect(.V4 { ip: 0x7f000001, port: PORT_A },until)?
+  defer { let _ = try blood_http_ext.close(move first) }
+  blood_http_ext.write_all(first,b"GET /redirect HTTP/1.1\r\nHost: AUTH_A\r\nAuthorization: Bearer fixture\r\nCookie: session=fixture\r\n\r\n",until)?
   let wire = [0u8;2048]
-  let (head,_,_,_) = blood_http.read_response_head(first,mut wire,false,false,until)?
-  assert std.bytes.eq(blood_http.view(wire,head.second)?,b"302")
-  let .Some(location) = blood_http.header(wire,head,b"location")? else { assert false; return }
-  let url = blood_http.view(wire,location)?
-  let .Some(authority) = blood_http.target_authority(b"GET",url)? else { assert false; return }
-  let policy = blood_http.RedirectPolicy.new(2,true,until)?
-  let decision = policy.decide(302,b"GET",b"AUTH_A",blood_http.view(url,authority)?,true,std.perf.now_ns())?
+  let (head,_,_,_) = blood_http_ext.read_response_head(first,mut wire,false,false,until)?
+  assert std.bytes.eq(blood_http_ext.view(wire,head.second)?,b"302")
+  let .Some(location) = blood_http_ext.header(wire,head,b"location")? else { assert false; return }
+  let url = blood_http_ext.view(wire,location)?
+  let .Some(authority) = blood_http_ext.target_authority(b"GET",url)? else { assert false; return }
+  let policy = blood_http_ext.RedirectPolicy.new(2,true,until)?
+  let decision = policy.decide(302,b"GET",b"AUTH_A",blood_http_ext.view(url,authority)?,true,std.perf.now_ns())?
   assert decision.follow && decision.strip_credentials
-  let second = blood_http.connect(.V4 { ip: 0x7f000002, port: PORT_B },until)?
-  defer { let _ = try blood_http.close(move second) }
+  let second = blood_http_ext.connect(.V4 { ip: 0x7f000002, port: PORT_B },until)?
+  defer { let _ = try blood_http_ext.close(move second) }
   // Rebuild the redirected request without the original credentials.
-  blood_http.write_all(second,b"GET /sink HTTP/1.1\r\nHost: AUTH_B\r\n\r\n",until)?
+  blood_http_ext.write_all(second,b"GET /sink HTTP/1.1\r\nHost: AUTH_B\r\n\r\n",until)?
   let body = [0u8;32]
-  let (h,n,_,_) = blood_http.read_message(second,mut wire,0,mut body,true,false,until)?
-  assert std.bytes.eq(blood_http.view(wire,h.second)?,b"200")
+  let (h,n,_,_) = blood_http_ext.read_message(second,mut wire,0,mut body,true,false,until)?
+  assert std.bytes.eq(blood_http_ext.view(wire,h.second)?,b"200")
   assert n == 5 && std.bytes.eq(body[0..n],b"clean")
   assert policy.decide(302,b"GET",b"AUTH_B",b"AUTH_B",true,std.perf.now_ns())?.follow
   assert !policy.decide(302,b"GET",b"AUTH_B",b"AUTH_B",true,std.perf.now_ns())?.follow
  }
 }
 test "incremental peer trailers and cancelled body read" {
- provide { blood_http.Linux, std.Unsafe } {
+ provide { blood_http_ext.Linux, std.Unsafe } {
   let until = std.perf.now_ns()+5000000000
-  let conn = blood_http.connect(.V4 { ip: 0x7f000001, port: PORT_A },until)?
-  defer { let _ = try blood_http.close(move conn) }
-  blood_http.write_all(conn,b"GET /trailers HTTP/1.1\r\nHost: AUTH_A\r\n\r\n",until)?
+  let conn = blood_http_ext.connect(.V4 { ip: 0x7f000001, port: PORT_A },until)?
+  defer { let _ = try blood_http_ext.close(move conn) }
+  blood_http_ext.write_all(conn,b"GET /trailers HTTP/1.1\r\nHost: AUTH_A\r\n\r\n",until)?
   let wire = [0u8;2048]
-  let (head,_,used,total) = blood_http.read_response_head(conn,mut wire,false,false,until)?
-  let reader = blood_http.BodyReader.new(head.framing,32)
+  let (head,_,used,total) = blood_http_ext.read_response_head(conn,mut wire,false,false,until)?
+  let reader = blood_http_ext.BodyReader.new(head.framing,32)
   let out = [0u8;32]
   let (consumed,written) = reader.feed(wire[used..total],mut out,false)?
   assert consumed <= total-used
   while !reader.done() {
-   let n = blood_http.read(conn,mut wire,until)?
+   let n = blood_http_ext.read(conn,mut wire,until)?
    if n == 0 { assert false; return }
    let (count,more) = reader.feed(wire[0..n],mut out[written..32],false)?
    assert count == n || reader.done()
@@ -48,27 +48,27 @@ test "incremental peer trailers and cancelled body read" {
   }
   assert written == 7 && std.bytes.eq(out[0..written],b"payload")
   assert std.bytes.eq(reader.trailers()?,b"X-Check: complete\r\n")
-  let stream = blood_http.connect(.V4 { ip: 0x7f000001, port: PORT_A },until)?
-  defer { let _ = try blood_http.close(move stream) }
-  blood_http.write_all(stream,b"GET /stream HTTP/1.1\r\nHost: AUTH_A\r\n\r\n",until)?
+  let stream = blood_http_ext.connect(.V4 { ip: 0x7f000001, port: PORT_A },until)?
+  defer { let _ = try blood_http_ext.close(move stream) }
+  blood_http_ext.write_all(stream,b"GET /stream HTTP/1.1\r\nHost: AUTH_A\r\n\r\n",until)?
   let (_,_,start,end) = read_head_or_close(stream,mut wire,until)?
   assert end >= start
   let short = std.perf.now_ns()+50000000
-  let result = try blood_http.read(stream,mut wire,short)
+  let result = try blood_http_ext.read(stream,mut wire,short)
   assert result is .Err(.Timeout)
  }
 }
-priv fn read_head_or_close(socket: blood_http.Socket, mut wire: [u8], until: u64)
- -> (blood_http.Head,blood_http.ResponseMode,u64,u64)
- needs { blood_http.Linux, std.Unsafe } fails { blood_http.Error } {
- match try blood_http.read_response_head(socket,mut wire,false,false,until) {
+priv fn read_head_or_close(socket: blood_http_ext.Socket, mut wire: [u8], until: u64)
+ -> (blood_http_ext.Head,blood_http_ext.ResponseMode,u64,u64)
+ needs { blood_http_ext.Linux, std.Unsafe } fails { blood_http_ext.Error } {
+ match try blood_http_ext.read_response_head(socket,mut wire,false,false,until) {
   .Ok((head,mode,start,end)) => (head,mode,start,end),
   .Err(e) => fail e,
  }
 }
 test "write cursor preserves partial progress on a failed writer" {
  let data = b"abcdef"
- let cursor = blood_http.WriteCursor.new()
+ let cursor = blood_http_ext.WriteCursor.new()
  cursor.advance(2,data.len())?
  cursor.advance(2,data.len())?
  assert std.bytes.eq(cursor.pending(data)?,b"ef")

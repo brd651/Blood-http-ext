@@ -1,0 +1,19 @@
+namespace blood_http_ext
+
+pub extern service Linux {
+ fn call(n: i64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 = "syscall"
+ fn alloc(n: u64, size: u64) -> u64 = "calloc"
+ fn free(p: u64) = "free"
+ fn errno() -> u64 = "__errno_location"
+ fn sendto(fd: i32, @ptr data: [u8], n: u64, flags: i32, addr: u64, size: u32) -> i64 = "sendto"
+ fn recvfrom(fd: i32, @ptr mut data: [u8], n: u64, flags: i32, addr: u64, size: u64) -> i64 = "recvfrom"
+}
+priv fn errno() -> i32 needs { Linux, std.Unsafe } {
+ std.ffi.Ptr.from_raw<i32>(Linux.errno()).read()
+}
+priv fn os_error() -> Error needs { Linux, std.Unsafe } { .Os { code: errno() } }
+priv fn alloc(size: u64) -> u64 needs { Linux } fails { Error } {
+ let p = Linux.alloc(1,size)
+ if p == 0 { fail Error.Os { code: 12 } }
+ p
+}

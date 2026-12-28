@@ -1,4 +1,4 @@
-namespace blood_http_tls
+namespace blood_http_ext_tls
 
 pub enum PoolError { Invalid, Busy, Stale, Closed }
 /// A ticket must be released with its stream or abandoned after a failed

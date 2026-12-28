@@ -1,0 +1,49 @@
+namespace blood_http_ext
+
+priv fn skip_bws(bytes: [u8], start: u64) -> u64 {
+ let p = start
+ while p < bytes.len() && (bytes[p] == 32 || bytes[p] == 9) { p += 1 }
+ p
+}
+
+priv fn extension_token(bytes: [u8], start: u64) -> u64 fails { Error } {
+ let p = start
+ while p < bytes.len() && token(bytes[p]) { p += 1 }
+ if p == start { fail Error.Protocol }
+ p
+}
+
+priv fn extension_value(bytes: [u8], start: u64) -> u64 fails { Error } {
+ if start >= bytes.len() || bytes[start] != 34 { return extension_token(bytes,start)? }
+ let p = start+1
+ while p < bytes.len() {
+  if bytes[p] == 34 { return p+1 }
+  if bytes[p] == 92 {
+   p += 1
+   if p == bytes.len() { fail Error.Protocol }
+  }
+  if (bytes[p] < 32 && bytes[p] != 9) || bytes[p] == 127 { fail Error.Protocol }
+  p += 1
+ }
+ fail Error.Protocol
+}
+
+// RFC 9112 section 7.1.1 permits bad whitespace around delimiters, never inside a token.
+priv fn chunk_size(bytes: [u8]) -> u64 fails { Error } {
+ let p = 0u64
+ let size = try { std.bytes.parse_u64(bytes,16,mut p)? } catch {
+  std.Malformed => fail Error.Protocol,
+  std.Overflow => fail Error.TooLarge,
+ }
+ if p > 16 { fail Error.TooLarge }
+ while p < bytes.len() {
+  p = skip_bws(bytes,p)
+  if p == bytes.len() || bytes[p] != 59 { fail Error.Protocol }
+  p = extension_token(bytes,skip_bws(bytes,p+1))?
+  let equal = skip_bws(bytes,p)
+  if equal < bytes.len() && bytes[equal] == 61 {
+   p = extension_value(bytes,skip_bws(bytes,equal+1))?
+  }
+ }
+ size
+}

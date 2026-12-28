@@ -1,0 +1,83 @@
+namespace blood_http_ext
+
+/// Generate a fresh mask for every client frame.
+pub fn websocket_client_frame(mut out: [u8], payload: [u8], opcode: u8, fin: bool)
+ -> u64 needs { std.sys.Random } fails { Error } {
+ let mask = std.sys.Random.bytes(4) catch { _ => fail Error.Os { code: 5 } }
+ if mask.len() != 4 { fail Error.Os { code: 5 } }
+ let key = std.bytes.load_u32_be(mask.view_of(),0)
+ encode_frame(mut out,payload,opcode,fin,.Some(key))?
+}
+@derive(Copy)
+pub struct Frame { pub fin: bool, pub opcode: u8, pub len: u64, pub consumed: u64 }
+priv fn opcode_ok(op: u8) -> bool { op == 0 || op == 1 || op == 2 || op == 8 || op == 9 || op == 10 }
+priv fn mask_byte(mask: u32, i: u64) -> u8 { (mask >> (24-(i%4)*8).to_u32()).to_u8() }
+/// Decode one frame. expect_mask is true on the server side.
+/// Payload is copied to out and unmasked. consumed leaves subsequent frames untouched.
+pub fn parse_frame(data: [u8], mut out: [u8], expect_mask: bool) -> Frame fails { Error } {
+ if data.len() < 2 { fail Error.Incomplete }
+ let fin = (data[0] & 128) != 0
+ let op = data[0] & 15
+ let masked = (data[1] & 128) != 0
+ if (data[0] & 0x70) != 0 || !opcode_ok(op) || masked != expect_mask { fail Error.Protocol }
+ let n = (data[1] & 127).to_u64()
+ let p = 2u64
+ if n == 126 {
+  if data.len() < 4 { fail Error.Incomplete }
+  n = std.bytes.load_u16_be(data,2).to_u64()
+  if n < 126 { fail Error.Protocol }
+  p = 4
+ } else if n == 127 {
+  if data.len() < 10 { fail Error.Incomplete }
+  n = std.bytes.load_u64_be(data,2)
+  if n < 65536 { fail Error.Protocol }
+  p = 10
+ }
+ if n > MAX_BODY { fail Error.TooLarge }
+ if op >= 8 && (!fin || n > 125 || (op == 8 && n == 1)) { fail Error.Protocol }
+ let key = 0u32
+ if masked {
+  if data.len()-p < 4 { fail Error.Incomplete }
+  key = std.bytes.load_u32_be(data,p)
+  p += 4
+ }
+ if n > data.len()-p { fail Error.Incomplete }
+ if n > out.len() { fail Error.NoSpace }
+ for i in 0..n { out[i] = data[p+i] ^ (if masked { mask_byte(key,i) } else { 0u8 }) }
+ if op == 8 && n >= 2 {
+  let code = std.bytes.load_u16_be(out,0).to_u32()
+  if !close_code(code) || !std.bytes.is_valid_utf8(out[2..n]) { fail Error.Protocol }
+ }
+ Frame { fin, opcode: op, len: n, consumed: p+n }
+}
+priv fn close_code(code: u32) -> bool {
+ (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) ||
+ (code >= 3000 && code <= 4999)
+}
+/// Encode a frame. Client callers must supply a fresh unpredictable mask.
+pub fn encode_frame(mut out: [u8], data: [u8], opcode: u8, fin: bool, mask: Option<u32>) -> u64 fails { Error } {
+ let n = data.len()
+ if n > MAX_BODY { fail Error.TooLarge }
+ if !opcode_ok(opcode) || (opcode >= 8 && (!fin || n > 125 || (opcode == 8 && n == 1))) { fail Error.Protocol }
+ if opcode == 8 && n >= 2 {
+  let code = std.bytes.load_u16_be(data,0).to_u32()
+  if !close_code(code) || !std.bytes.is_valid_utf8(data[2..n]) { fail Error.Protocol }
+ }
+ let p = 2u64
+ let extra = if mask.is_some() { 4u64 } else { 0u64 }
+ let header_size = if n < 126 { 2u64 } else if n <= 65535 { 4u64 } else { 10u64 }
+ if out.len() < header_size+extra || n > out.len()-header_size-extra { fail Error.NoSpace }
+ out[0] = opcode | (if fin { 128u8 } else { 0u8 })
+ out[1] = (if mask.is_some() { 128u8 } else { 0u8 }) |
+          (if n < 126 { n.to_u8() } else if n <= 65535 { 126u8 } else { 127u8 })
+ if header_size == 4 { std.bytes.store_u16_be_slice(mut out,2,n.to_u16()) }
+ if header_size == 10 { std.bytes.store_u64_be_slice(mut out,2,n) }
+ let key = 0u32
+ if mask is .Some(v) {
+  key = v
+  std.bytes.store_u32_be_slice(mut out,header_size,v)
+ }
+ p = header_size+extra
+ for i in 0..n { out[p+i] = data[i] ^ (if mask.is_some() { mask_byte(key,i) } else { 0u8 }) }
+ p+n
+}

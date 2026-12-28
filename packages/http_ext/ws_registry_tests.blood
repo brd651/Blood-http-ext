@@ -1,0 +1,15 @@
+namespace blood_http_ext
+
+test "websocket accept and upgrade lifetime are bounded" {
+ let out = [0u8;128]
+ assert (try websocket_response_head(mut out,[33u8;28])).is_err()
+ let accept = websocket_accept_value(b"dGhlIHNhbXBsZSBub25jZQ==")?
+ assert std.bytes.eq(accept.bytes,b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+ let r = UpgradeRegistry.new(1)?
+ let t = r.admit()?
+ assert (try r.admit()).is_err()
+ r.drain(50)
+ assert r.close_at(t) is .Some(50)
+ assert (try r.admit()).is_err()
+ assert r.remove(t) && !r.remove(t)
+}

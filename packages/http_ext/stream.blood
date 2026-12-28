@@ -1,0 +1,97 @@
+namespace blood_http_ext
+
+@derive(Copy)
+pub enum BodyPhase { Fixed, UntilClose, Size, SizeLF, Data, DataCR, DataLF, Trailer, Done }
+pub struct BodyReader {
+ priv phase: BodyPhase, priv remaining: u64, priv total: u64, priv limit: u64,
+ priv trailer_count: u64, priv line: Vec<u8>, priv trailer_bytes: u64, priv trailers: Vec<u8>,
+}
+pub fn BodyReader.new(framing: Framing, limit: u64) -> BodyReader {
+ let phase = BodyPhase.Done
+ let remaining = 0u64
+ match framing {
+  .Empty => (),
+  .Fixed { len } => { phase = BodyPhase.Fixed; remaining = len },
+  .Chunked => { phase = BodyPhase.Size },
+  .UntilClose => { phase = BodyPhase.UntilClose },
+ }
+ if phase is .Fixed && remaining == 0 { phase = BodyPhase.Done }
+ BodyReader { phase, remaining, total: 0, limit, trailer_count: 0, line: [], trailer_bytes: 0, trailers: [] }
+}
+pub fn BodyReader.done(r: BodyReader) -> bool { r.phase is .Done }
+pub fn BodyReader.total(r: BodyReader) -> u64 { r.total }
+/// Validated trailer fields, available only after the entire body completes.
+pub fn BodyReader.trailers(r: BodyReader) -> [u8] from { r } fails { Error } {
+ if !r.done() { fail Error.Incomplete }
+ r.trailers.view_of()
+}
+/// Returns consumed wire bytes and produced payload bytes. Preserve unused input.
+pub fn BodyReader.feed(mut r: BodyReader, input: [u8], mut output: [u8], eof: bool)
+ -> (u64,u64) fails { Error } {
+ let p = 0u64
+ let q = 0u64
+ while p < input.len() && !r.done() {
+  match r.phase {
+   .Fixed | .Data | .UntilClose => {
+    let count = std.num.min(input.len()-p,output.len()-q)
+    if count == 0 { break }
+    if !(r.phase is .UntilClose) { count = std.num.min(count,r.remaining) }
+    if r.total > r.limit || count > r.limit-r.total { fail Error.TooLarge }
+    let _ = std.slice.copy_bytes(mut output[q..q+count],input[p..p+count])
+    p += count; q += count; r.total += count
+    if !(r.phase is .UntilClose) {
+     r.remaining -= count
+     if r.remaining == 0 { r.phase = if r.phase is .Fixed { BodyPhase.Done } else { BodyPhase.DataCR } }
+    }
+   },
+   .Size => {
+    if input[p] == 13 {
+     r.remaining = chunk_size(r.line.view_of())?
+     r.line.clear()
+     r.phase = BodyPhase.SizeLF
+    } else {
+     if input[p] == 10 { fail Error.Protocol }
+     if r.line.len() >= 8192 { fail Error.TooLarge }
+     r.line.push(input[p])
+    }
+    p += 1
+   },
+   .SizeLF => {
+    if input[p] != 10 { fail Error.Protocol }
+    p += 1
+    if r.remaining > r.limit-r.total { fail Error.TooLarge }
+    r.phase = if r.remaining == 0 { BodyPhase.Trailer } else { BodyPhase.Data }
+   },
+   .DataCR => { if input[p] != 13 { fail Error.Protocol }; p += 1; r.phase = BodyPhase.DataLF },
+   .DataLF => { if input[p] != 10 { fail Error.Protocol }; p += 1; r.phase = BodyPhase.Size },
+   .Trailer => {
+    if r.trailer_bytes >= MAX_HEAD { fail Error.TooLarge }
+    r.trailer_bytes += 1
+    r.line.push(input[p]); p += 1
+    let n = r.line.len()
+    if input[p-1] == 10 {
+     if n < 2 || r.line[n-2] != 13 { fail Error.Protocol }
+     if n == 2 { r.phase = BodyPhase.Done }
+     else {
+      if r.trailer_count >= MAX_HEADERS { fail Error.TooLarge }
+      r.trailer_count += 1
+      let bytes = r.line.view_of()
+      let (name,_) = header_parts(bytes,0,n-2)?
+      if eq_ci(view(bytes,name)?,b"content-length") || eq_ci(view(bytes,name)?,b"transfer-encoding") ||
+         eq_ci(view(bytes,name)?,b"host") { fail Error.Protocol }
+      if eq_ci(view(bytes,name)?,b"connection") || eq_ci(view(bytes,name)?,b"authorization") ||
+         eq_ci(view(bytes,name)?,b"trailer") || eq_ci(view(bytes,name)?,b"upgrade") { fail Error.Protocol }
+      for c in r.line { r.trailers.push(c) }
+     }
+     r.line.clear()
+    }
+   },
+   .Done => break,
+  }
+ }
+ if eof && p == input.len() {
+  if r.phase is .UntilClose { r.phase = BodyPhase.Done }
+  else if !r.done() { fail Error.Incomplete }
+ }
+ (p,q)
+}

@@ -1,0 +1,85 @@
+namespace blood_http_ext
+
+priv fn eq_ci(a: [u8], b: [u8]) -> bool {
+ if a.len() != b.len() { return false }
+ for i in 0..a.len() { if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false } }
+ true
+}
+priv fn token(c: u8) -> bool {
+ (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+ c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 ||
+ c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+priv fn line_end(data: [u8], start: u64) -> u64 fails { Error } {
+ let i = start
+ while i < data.len() && i < MAX_HEAD {
+  if data[i] == 10 { fail Error.Invalid }
+  if data[i] == 13 {
+   if i+1 >= data.len() { fail Error.Incomplete }
+   if data[i+1] != 10 { fail Error.Invalid }
+   return i
+  }
+  i += 1
+ }
+ if i >= MAX_HEAD { fail Error.TooLarge }
+ fail Error.Incomplete
+}
+priv fn header_parts(data: [u8], start: u64, end: u64) -> (Span,Span) fails { Error } {
+ let i = start
+ while i < end && token(data[i]) { i += 1 }
+ if i == start || i == end || data[i] != 58 { fail Error.Invalid }
+ let name = Span { start, len: i-start }
+ i += 1
+ while i < end && (data[i] == 32 || data[i] == 9) { i += 1 }
+ let value = i
+ while i < end {
+  if (data[i] < 32 && data[i] != 9) || data[i] == 127 { fail Error.Invalid }
+  i += 1
+ }
+ let last = end
+ while last > value && (data[last-1] == 32 || data[last-1] == 9) { last -= 1 }
+ (name,Span { start: value, len: last-value })
+}
+pub fn view(data: [u8], span: Span) -> [u8] from { data } fails { Error } {
+ if span.start > data.len() || span.len > data.len()-span.start { fail Error.Invalid }
+ data[span.start..span.start+span.len]
+}
+priv fn decimal(data: [u8]) -> u64 fails { Error } {
+ let at = 0u64
+ let number = try { std.bytes.parse_u64(data,10,mut at)? } catch {
+  std.Malformed => fail Error.Invalid,
+  std.Overflow => fail Error.TooLarge,
+ }
+ if at != data.len() { fail Error.Invalid }
+ number
+}
+/// Return a single header value. Duplicate names are rejected for this lookup.
+pub fn header(data: [u8], head: Head, key: [u8]) -> Option<Span> fails { Error } {
+ if head.end > data.len() || head.headers_start > head.end { fail Error.Invalid }
+ let found: Option<Span> = .None
+ let pos = head.headers_start
+ while pos < head.end {
+  let end = line_end(data,pos)?
+  if end == pos { break }
+  let (name,value) = header_parts(data,pos,end)?
+  if eq_ci(view(data,name)?,key) {
+   if found.is_some() { fail Error.Protocol }
+   found = .Some(value)
+  }
+  pos = end+2
+ }
+ found
+}
+pub fn has_token(value: [u8], wanted: [u8]) -> bool {
+ let pos = 0u64
+ while pos < value.len() {
+  while pos < value.len() && (value[pos] == 32 || value[pos] == 9 || value[pos] == 44) { pos += 1 }
+  let start = pos
+  while pos < value.len() && token(value[pos]) { pos += 1 }
+  if pos == start { return false }
+  if eq_ci(value[start..pos],wanted) { return true }
+  while pos < value.len() && (value[pos] == 32 || value[pos] == 9) { pos += 1 }
+  if pos < value.len() && value[pos] != 44 { return false }
+ }
+ false
+}

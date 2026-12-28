@@ -1,4 +1,4 @@
-namespace blood_http_runtime
+namespace blood_http_ext_runtime
 
 /// Registration and reservation belong to one session. The caller owns
 /// the socket, and must detach before closing it.
@@ -10,7 +10,7 @@ pub enum DriverError {
  Budget { reason: brt_resources.Denied }, Poll { reason: brt_events.Error },
 }
 pub fn attach(mut poller: brt_events.Poller, mut budget: brt_resources.Budget,
- socket: blood_http.Socket, group: u64, bytes: u64) -> Attachment
+ socket: blood_http_ext.Socket, group: u64, bytes: u64) -> Attachment
  needs { brt_events.Native, std.Unsafe } fails { DriverError } {
  let lease = budget.reserve(group,brt_resources.Cost { bytes, fds: 1 }) catch { e => { fail DriverError.Budget { reason: e } } }
  let registration = poller.add(socket.fd(),brt_events.READ) catch { e => { let _ = budget.release(lease); fail DriverError.Poll { reason: e } } }

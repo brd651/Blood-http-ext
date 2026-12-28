@@ -1,0 +1,35 @@
+namespace blood_http_ext
+
+test "chunked decoding checks delimiters trailers and limits" {
+ let out = [0u8;32]
+ let (n,used) = decode_chunks(b"3\r\nabc\r\n2;foo=bar\r\nde\r\n0\r\nX-Test: yes\r\n\r\nNEXT",mut out)?
+ assert n == 5 && std.bytes.eq(out[0..n],b"abcde") && used == 41
+ assert (try decode_chunks(b"1\r\nx!!",mut out)).is_err()
+ assert (try decode_chunks(b"0\r\nContent-Length: 4\r\n\r\n",mut out)).is_err()
+ match try decode_chunks(b"5\r\nabc",mut out) { .Err(.Incomplete) => (), _ => assert false }
+ let encoded = [0u8;64]
+ let size = encode_chunk(mut encoded,b"hello")?
+ assert std.bytes.eq(encoded[0..size],b"5\r\nhello\r\n")
+}
+
+test "buffered and incremental decoding agree at every split including extensions" {
+ let wire = b"1 \t; q = \"a;\\\"b\" ; flag\r\nx\r\n0\r\nX: y\r\n\r\nNEXT"
+ let out = [0u8;1]
+ let (size,used) = decode_chunks(wire,mut out)?
+ assert size == 1 && out[0] == 120 && used == wire.len()-4
+ for split in 0..used+1 {
+  let reader = BodyReader.new(.Chunked,1)
+  let buf = [0u8;1]
+  let (first,a) = reader.feed(wire[0..split],mut buf,false)?
+  let (second,b) = reader.feed(wire[first..wire.len()],mut buf[a..1],true)?
+  assert first == split && first+second == used && a+b == 1 && buf[0] == 120
+  assert std.bytes.eq(reader.trailers()?,b"X: y\r\n")
+ }
+}
+test "incomplete extension values and forbidden trailers are rejected" {
+ let out = [0u8;2]
+ assert (try decode_chunks(b"0;=x\r\n\r\n",mut out)).is_err()
+ assert (try decode_chunks(b"0;x=\r\n\r\n",mut out)).is_err()
+ assert (try decode_chunks(b"0;x=\"unfinished\r\n\r\n",mut out)).is_err()
+ assert (try decode_chunks(b"0\r\nConnection: close\r\n\r\n",mut out)).is_err()
+}

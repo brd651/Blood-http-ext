@@ -1,32 +1,32 @@
 namespace monitor_consumer
 
 test "monitor serves fast client while stalled client drains" {
- provide { blood_http.Linux, brt_events.Native, std.Unsafe } {
-  let listener = blood_http.listen(.V4 { ip: 0x7f000001, port: 0 },16)?
-  defer { let _ = try blood_http.close(move listener) }
-  let address = blood_http.local_addr(listener)?
+ provide { blood_http_ext.Linux, brt_events.Native, std.Unsafe } {
+  let listener = blood_http_ext.listen(.V4 { ip: 0x7f000001, port: 0 },16)?
+  defer { let _ = try blood_http_ext.close(move listener) }
+  let address = blood_http_ext.local_addr(listener)?
   let deadline = std.perf.now_ns()+5000000000
   let poller = brt_events.Poller.new(8)?
   defer brt_events.Poller.close(move poller)
   let limits = brt_resources.Limits { jobs: 4, bytes: 300000, fds: 4 }
   let .Some(budget) = brt_resources.Budget.new(limits,[limits]) else { assert false; return }
-  let monitor = blood_http_runtime.Monitor.new(4)?
+  let monitor = blood_http_ext_runtime.Monitor.new(4)?
   defer monitor.close(mut poller,mut budget)
-  let stream_limits = blood_http.StreamLimits { header_bytes: 1024, body_bytes: 1024,
+  let stream_limits = blood_http_ext.StreamLimits { header_bytes: 1024, body_bytes: 1024,
    pending_bytes: 1024, request_ns: 4000000000, idle_ns: 4000000000 }
-  let stalled = blood_http.connect(address,deadline)?
-  defer { let _ = try blood_http.close(move stalled) }
-  blood_http.write_all(stalled,b"GET /metrics HTTP/1.1\r\nHost:",deadline)?
+  let stalled = blood_http_ext.connect(address,deadline)?
+  defer { let _ = try blood_http_ext.close(move stalled) }
+  blood_http_ext.write_all(stalled,b"GET /metrics HTTP/1.1\r\nHost:",deadline)?
   monitor.tick(listener,mut poller,mut budget,stream_limits,b"healthy",std.perf.now_ns())?
-  let fast = blood_http.connect(address,deadline)?
-  defer { let _ = try blood_http.close(move fast) }
-  blood_http.write_all(fast,b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n",deadline)?
+  let fast = blood_http_ext.connect(address,deadline)?
+  defer { let _ = try blood_http_ext.close(move fast) }
+  blood_http_ext.write_all(fast,b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n",deadline)?
   while monitor.stats().completed == 0 && std.perf.now_ns() < deadline {
    monitor.tick(listener,mut poller,mut budget,stream_limits,b"healthy",std.perf.now_ns())?
   }
   assert monitor.stats().completed == 1
   let response = [0u8;256]
-  let n = blood_http.read(fast,mut response,deadline)?
+  let n = blood_http_ext.read(fast,mut response,deadline)?
   assert n > 0
   monitor.drain(std.perf.now_ns())
   monitor.tick(listener,mut poller,mut budget,stream_limits,b"healthy",std.perf.now_ns())?
@@ -36,22 +36,22 @@ test "monitor serves fast client while stalled client drains" {
 }
 
 test "monitor snapshots response before partial writes" {
- provide { blood_http.Linux, brt_events.Native, std.Unsafe } {
-  let listener = blood_http.listen(.V4 { ip: 0x7f000001, port: 0 },8)?
-  defer { let _ = try blood_http.close(move listener) }
-  let address = blood_http.local_addr(listener)?
+ provide { blood_http_ext.Linux, brt_events.Native, std.Unsafe } {
+  let listener = blood_http_ext.listen(.V4 { ip: 0x7f000001, port: 0 },8)?
+  defer { let _ = try blood_http_ext.close(move listener) }
+  let address = blood_http_ext.local_addr(listener)?
   let deadline = std.perf.now_ns()+5000000000
   let poller = brt_events.Poller.new(8)?
   defer brt_events.Poller.close(move poller)
   let limits = brt_resources.Limits { jobs: 4, bytes: 300000, fds: 4 }
   let .Some(budget) = brt_resources.Budget.new(limits,[limits]) else { assert false; return }
-  let monitor = blood_http_runtime.Monitor.new(4)?
+  let monitor = blood_http_ext_runtime.Monitor.new(4)?
   defer monitor.close(mut poller,mut budget)
-  let stream_limits = blood_http.StreamLimits { header_bytes: 1024, body_bytes: 1024,
+  let stream_limits = blood_http_ext.StreamLimits { header_bytes: 1024, body_bytes: 1024,
    pending_bytes: 1024, request_ns: 4000000000, idle_ns: 4000000000 }
-  let client = blood_http.connect(address,deadline)?
-  defer { let _ = try blood_http.close(move client) }
-  blood_http.write_all(client,b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n",deadline)?
+  let client = blood_http_ext.connect(address,deadline)?
+  defer { let _ = try blood_http_ext.close(move client) }
+  blood_http_ext.write_all(client,b"GET /metrics HTTP/1.1\r\nHost: local\r\n\r\n",deadline)?
   let original = [0x61u8;2048]
   let changed = [0x62u8;1]
   // First tick admits. Second sends the head and at most 1024 body bytes.
@@ -65,7 +65,7 @@ test "monitor snapshots response before partial writes" {
   let response = [0u8;2304]
   let received = 0u64
   while received < response.len() {
-   let n = blood_http.read(client,mut response[received..response.len()],deadline)?
+   let n = blood_http_ext.read(client,mut response[received..response.len()],deadline)?
    if n == 0 { break }
    received += n
   }
@@ -76,17 +76,17 @@ test "monitor snapshots response before partial writes" {
 }
 
 test "resolved origin refreshes across configuration generations" {
- provide { blood_http.Linux, blood_dns.Linux, std.Unsafe } {
-  let server = blood_dns.Server.V4 { ip: 0x7f000001, port: DNS_PORT }
-  let resolver = blood_dns.Resolver.new([server],1,2000000000)?
-  let pool = blood_http.OriginPool.new(b"AUTHORITY",2,1000000000)?
-  defer blood_http.OriginPool.close(move pool)
+ provide { std.sys.Random.Live, blood_http_ext.Linux, blood_dns_ext.Linux, std.Unsafe } {
+  let server = blood_dns_ext.Server.V4 { ip: 0x7f000001, port: DNS_PORT }
+  let resolver = blood_dns_ext.Resolver.new([server],1,2000000000)?
+  let pool = blood_http_ext.OriginPool.new(b"AUTHORITY",2,1000000000)?
+  defer blood_http_ext.OriginPool.close(move pool)
   let wire = [0u8;1024]
   let body = [0u8;64]
-  let progress = blood_http.RequestProgress { delivery: .NotSent, sent: 0 }
+  let progress = blood_http_ext.RequestProgress { delivery: .NotSent, sent: 0 }
   let deadline = std.perf.now_ns()+5000000000
   for generation in 1u64..3u64 {
-   let (_,n) = blood_http_dns.exchange(mut resolver,mut pool,b"example.test",HTTP_PORT,
+   let (_,n) = blood_http_ext_dns.exchange(mut resolver,mut pool,b"example.test",HTTP_PORT,
     generation,b"GET / HTTP/1.1\r\nHost: AUTHORITY\r\n\r\n",mut wire,mut body,false,
     deadline,mut progress)?
    assert n == 7

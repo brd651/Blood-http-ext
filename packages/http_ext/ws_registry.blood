@@ -1,0 +1,64 @@
+namespace blood_http_ext
+
+/// Tracks externally owned upgraded transports. The owner must close each
+/// transport and remove its token after the close handshake or deadline.
+@derive(Copy, std.Eq)
+pub struct UpgradeToken { priv owner: u64, priv id: u64 }
+priv struct UpgradeSlot { priv token: UpgradeToken, priv close_at: u64, priv closing: bool }
+pub struct UpgradeRegistry {
+ priv owner: u64, priv maximum: u64, priv slots: Vec<UpgradeSlot>, priv draining: bool,
+}
+pub fn UpgradeRegistry.new(maximum: u64) -> UpgradeRegistry fails { Error } {
+ if maximum == 0 || maximum > 65536 { fail Error.Invalid }
+ UpgradeRegistry { owner: std.sync.next_unique_id(), maximum, slots: [], draining: false }
+}
+pub fn UpgradeRegistry.admit(mut r: UpgradeRegistry) -> UpgradeToken fails { Error } {
+ if r.draining { fail Error.Closed }
+ if r.slots.len() >= r.maximum { fail Error.Busy }
+ let token = UpgradeToken { owner: r.owner, id: std.sync.next_unique_id() }
+ r.slots.push(UpgradeSlot { token, close_at: std.u64.MAX, closing: false })
+ token
+}
+pub fn UpgradeRegistry.remove(mut r: UpgradeRegistry, token: UpgradeToken) -> bool {
+ if token.owner != r.owner { return false }
+ for i in 0..r.slots.len() {
+  if r.slots[i].token == token {
+   // Swap the last entry into the removed slot.
+   let last = r.slots.len()-1
+   if i != last { r.slots[i] = r.slots[last] }
+   let _ = r.slots.try_pop()
+   return true
+  }
+ }
+ false
+}
+pub fn UpgradeRegistry.drain(mut r: UpgradeRegistry, deadline: u64) {
+ r.draining = true
+ for i in 0..r.slots.len() {
+  r.slots[i].closing = true
+  if deadline < r.slots[i].close_at { r.slots[i].close_at = deadline }
+ }
+}
+/// Owners send a close frame while closing and force-close at close_at.
+pub fn UpgradeRegistry.close_at(r: UpgradeRegistry, token: UpgradeToken) -> Option<u64> {
+ for slot in r.slots { if slot.token == token && slot.closing { return .Some(slot.close_at) } }
+ .None
+}
+/// Close-handshake deadline for a transferred WebSocket. The owner sends
+/// one close frame, continues reading control frames, then closes the socket.
+pub struct WebSocketClose {
+ priv sent: bool, priv received: bool, priv deadline: u64, priv closing: bool,
+}
+pub fn WebSocketClose.new() -> WebSocketClose {
+ WebSocketClose { sent: false, received: false, deadline: std.u64.MAX, closing: false }
+}
+pub fn WebSocketClose.begin(mut s: WebSocketClose, deadline: u64) {
+ s.closing = true
+ if deadline < s.deadline { s.deadline = deadline }
+}
+pub fn WebSocketClose.sent(mut s: WebSocketClose) { s.sent = true; s.closing = true }
+pub fn WebSocketClose.received(mut s: WebSocketClose) { s.received = true; s.closing = true }
+pub fn WebSocketClose.need_reply(s: WebSocketClose) -> bool { s.received && !s.sent }
+pub fn WebSocketClose.done(s: WebSocketClose, now: u64) -> bool {
+ (s.sent && s.received) || (s.closing && now >= s.deadline)
+}

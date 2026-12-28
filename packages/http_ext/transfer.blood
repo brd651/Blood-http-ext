@@ -1,0 +1,47 @@
+namespace blood_http_ext
+
+/// Byte-oriented output cursor for any transport, including an externally
+/// owned Blood-TLS connection. Acknowledge only bytes actually written.
+pub struct WriteCursor { priv offset: u64 }
+pub fn WriteCursor.new() -> WriteCursor { WriteCursor { offset: 0 } }
+pub fn WriteCursor.pending(c: WriteCursor, bytes: [u8]) -> [u8] from { bytes } fails { Error } {
+ if c.offset > bytes.len() { fail Error.Invalid }
+ bytes[c.offset..bytes.len()]
+}
+pub fn WriteCursor.advance(mut c: WriteCursor, count: u64, length: u64) fails { Error } {
+ if c.offset > length || count > length-c.offset { fail Error.Invalid }
+ c.offset += count
+}
+pub fn WriteCursor.done(c: WriteCursor, length: u64) -> bool { c.offset == length }
+
+/// Drive a socket body into a bounded consumer. False aborts the operation.
+/// Following wire bytes are moved to the start of wire on success.
+pub fn stream_body(socket: Socket, framing: Framing, mut wire: [u8], start: u64,
+ end: u64, mut scratch: [u8], limit: u64, deadline: u64,
+ consume: |[u8]| -> bool from {}) -> (u64,u64)
+ needs { Linux, std.Unsafe } fails { Error } {
+ if start > end || end > wire.len() || wire.len() == 0 || scratch.len() == 0 { fail Error.Invalid }
+ let reader = BodyReader.new(framing,limit)
+ let pos = start
+ let used = end
+ loop {
+  let (n,m) = reader.feed(wire[pos..used],mut scratch,false)?
+  pos += n
+  if m != 0 && !consume(scratch[0..m]) { fail Error.Closed }
+  if reader.done() {
+   let left = used-pos
+   for i in 0..left { wire[i] = wire[pos+i] }
+   return (reader.total(),left)
+  }
+  if pos < used { continue }
+  let count = read(socket,mut wire,deadline)?
+  if count == 0 {
+   let _ = reader.feed([],mut scratch,true)?
+   if !reader.done() { fail Error.Incomplete }
+   return (reader.total(),0)
+  }
+  pos = 0
+  used = count
+ }
+ (0,0)
+}

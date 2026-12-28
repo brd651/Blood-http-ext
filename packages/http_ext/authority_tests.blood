@@ -1,0 +1,22 @@
+namespace blood_http_ext
+
+test "request authority and target forms are checked before routing" {
+ assert (try parse_head(b"GET / HTTP/1.1\r\nHost: bad/name\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET nowhere HTTP/1.1\r\nHost: ref.test\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"GET * HTTP/1.1\r\nHost: a\r\n\r\n",false)).is_err()
+ assert (try parse_head(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",false)).is_ok()
+ assert (try parse_head(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",false)).is_ok()
+ assert (try parse_head(b"CONNECT example.test HTTP/1.1\r\nHost: example.test\r\n\r\n",false)).is_err()
+ assert valid_authority(b"[2001:db8::1]:8080",false)
+ assert valid_authority(b"[::ffff:127.0.0.1]",false)
+ assert !valid_authority(b"[1::2::3]",false)
+ assert !valid_authority(b"[::1]:65536",false)
+ let wire = b"GET http://real.test/a?q=1 HTTP/1.1\r\nHost: other.test\r\n\r\nNEXT"
+ let h = parse_head(wire,false)?
+ assert std.bytes.eq(request_authority(wire,h)?,b"real.test")
+ assert std.bytes.eq(wire[h.end..wire.len()],b"NEXT")
+ let out = [0u8;256]
+ assert (try request_head(mut out,b"GET",b"nowhere",b"ref.test",0)).is_err()
+ assert (try request_head(mut out,b"GET",b"/",b"bad/name",0)).is_err()
+}

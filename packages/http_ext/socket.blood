@@ -1,0 +1,37 @@
+namespace blood_http_ext
+
+pub linear struct Socket { priv fd: i32 }
+priv fn owned(fd: i64) -> Socket needs { Linux, std.Unsafe } fails { Error } {
+ if fd < 0 { fail os_error() }
+ Socket { fd: fd.to_i32() }
+}
+pub fn close(move socket: Socket) needs { Linux, std.Unsafe } fails { Error } {
+ let Socket { fd } = move socket
+ if Linux.call(3,fd.to_u64(),0,0,0,0,0) < 0 { fail os_error() }
+}
+priv fn create(addr: Address) -> Socket needs { Linux, std.Unsafe } fails { Error } {
+ let family = match addr { .V4 { .. } => 2u64, .V6 { .. } => 10u64 }
+ owned(Linux.call(41,family,0x80801,0,0,0,0))?
+}
+/// Wait for readiness against an absolute monotonic deadline. Zero is invalid.
+priv fn ready(socket: Socket, events: u32, deadline: u64) needs { Linux, std.Unsafe } fails { Error } {
+ let p = alloc(8)?
+ defer Linux.free(p)
+ std.ffi.MutPtr.from_raw<i32>(p).write(socket.fd)
+ std.ffi.MutPtr.from_raw<u16>(p+4).write(events.to_u16())
+ loop {
+  if std.tasks.scope_cancelled() { fail Error.Cancelled }
+  let now = std.perf.now_ns()
+  if deadline <= now { fail Error.Timeout }
+  let remaining = deadline-now
+  let slice = std.num.min(remaining,50000000u64)
+  let ms = (slice+999999)/1000000
+  let n = Linux.call(7,p,1,ms,0,0,0)
+  if n > 0 {
+   let flags = std.ffi.Ptr.from_raw<u16>(p+6).read()
+   if (flags & 32) != 0 { fail Error.Closed }
+   return
+  }
+  if n < 0 && errno() != 4 { fail os_error() }
+ }
+}

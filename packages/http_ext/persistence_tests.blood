@@ -1,0 +1,24 @@
+namespace blood_http_ext
+
+test "pool rejects other hosts and honors connection close" {
+ provide { Linux, std.Unsafe } {
+ let pool = OriginPool.new(b"example.test",1,100)?
+ defer OriginPool.close(move pool)
+ assert pool.validate(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")?
+ let closing = b"GET / HTTP/1.1\r\nHost: EXAMPLE.TEST\r\nConnection: close\r\n\r\n"
+ assert pool.validate(closing)?
+ assert !persistence(closing,parse_head(closing,false)?,true)?
+ assert (try pool.validate(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n")).is_err()
+}
+}
+
+
+test "pooled requests must contain exactly one complete body" {
+ let pool = OriginPool.new(b"local",1,100)?
+ provide { Linux, std.Unsafe } {
+  defer OriginPool.close(move pool)
+  assert (try pool.validate(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\nabc")).is_ok()
+  assert (try pool.validate(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\nab")).is_err()
+  assert (try pool.validate(b"GET / HTTP/1.1\r\nHost: local\r\n\r\nGET / HTTP/1.1\r\nHost: local\r\n\r\n")).is_err()
+ }
+}

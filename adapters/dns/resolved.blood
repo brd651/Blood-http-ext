@@ -1,22 +1,22 @@
-namespace blood_http_dns
+namespace blood_http_ext_dns
 
 /// Convert independent family answers to bounded connection candidates.
 /// Authority and TLS identity remain the caller's original hostname.
 pub struct ResolvedTargets {
- pub addresses: Vec<blood_http.Address>, pub expires_at_ns: u64, pub config_generation: u64,
- pub ipv4: blood_dns.FamilyResult, pub ipv6: blood_dns.FamilyResult,
+ pub addresses: Vec<blood_http_ext.Address>, pub expires_at_ns: u64, pub config_generation: u64,
+ pub ipv4: blood_dns_ext.FamilyResult, pub ipv6: blood_dns_ext.FamilyResult,
 }
-pub fn resolve_targets(mut resolver: blood_dns.Resolver, host: [u8], port: u16,
+pub fn resolve_targets(mut resolver: blood_dns_ext.Resolver, host: [u8], port: u16,
  deadline: u64, config_generation: u64) -> ResolvedTargets
- needs { blood_dns.Linux, std.Unsafe } fails { blood_dns.Error } {
- if port == 0 { fail blood_dns.Error.Invalid }
- let name = blood_dns.Name.parse(host)?
+ needs { blood_dns_ext.Linux, std.Unsafe, std.sys.Random } fails { blood_dns_ext.Error } {
+ if port == 0 { fail blood_dns_ext.Error.Invalid }
+ let name = blood_dns_ext.Name.parse(host)?
  let result = resolver.resolve_host(name,deadline,config_generation)
  targets_from(move result,port)
 }
 /// Also accepts a HostLookup result from the optional asynchronous resolver.
-pub fn targets_from(move result: blood_dns.ResolvedHost, port: u16) -> ResolvedTargets {
- let addresses: Vec<blood_http.Address> = []
+pub fn targets_from(move result: blood_dns_ext.ResolvedHost, port: u16) -> ResolvedTargets {
+ let addresses: Vec<blood_http_ext.Address> = []
  if result.ipv4 is .Found { answers, .. } {
   for i in 0..answers.len() {
    if answers.get(i) is .Some(ip) {
@@ -43,18 +43,18 @@ pub fn targets_from(move result: blood_dns.ResolvedHost, port: u16) -> ResolvedT
 
 /// Refresh only with candidates obtained for this pool's original host.
 /// The caller retains the family results for diagnostics.
-pub fn refresh(mut pool: blood_http.OriginPool, targets: ResolvedTargets)
- needs { blood_http.Linux, std.Unsafe } fails { blood_http.Error } {
- if targets.addresses.len() == 0 { fail blood_http.Error.Closed }
+pub fn refresh(mut pool: blood_http_ext.OriginPool, targets: ResolvedTargets)
+ needs { blood_http_ext.Linux, std.Unsafe } fails { blood_http_ext.Error } {
+ if targets.addresses.len() == 0 { fail blood_http_ext.Error.Closed }
  // Vec-backed targets are copied into a bounded caller-owned slice.
- if targets.addresses.len() > 256 { fail blood_http.Error.TooLarge }
- let slots = [blood_http.Address.V4 { ip: 0, port: 0 };256]
+ if targets.addresses.len() > 256 { fail blood_http_ext.Error.TooLarge }
+ let slots = [blood_http_ext.Address.V4 { ip: 0, port: 0 };256]
  for i in 0..targets.addresses.len() { slots[i] = targets.addresses[i] }
  if targets.expires_at_ns <= std.perf.now_ns() {
   let zero = false
   if targets.ipv4 is .Found { answers, .. } { if answers.len() > 0 && answers.ttl == 0 { zero = true } }
   if targets.ipv6 is .Found { answers, .. } { if answers.len() > 0 && answers.ttl == 0 { zero = true } }
-  if !zero { fail blood_http.Error.Timeout }
+  if !zero { fail blood_http_ext.Error.Timeout }
   pool.update_once(slots[0..targets.addresses.len()],targets.config_generation)?
   return
  }
@@ -62,14 +62,14 @@ pub fn refresh(mut pool: blood_http.OriginPool, targets: ResolvedTargets)
 }
 
 pub enum ResolveExchangeError {
- Dns { reason: blood_dns.Error }, Http { reason: blood_http.Error },
+ Dns { reason: blood_dns_ext.Error }, Http { reason: blood_http_ext.Error },
 }
 /// Refresh on expiry or configuration change and perform one exchange.
 /// The host and port must describe the authority used to create the pool.
-pub fn exchange(mut resolver: blood_dns.Resolver, mut pool: blood_http.OriginPool,
+pub fn exchange(mut resolver: blood_dns_ext.Resolver, mut pool: blood_http_ext.OriginPool,
  host: [u8], port: u16, config_generation: u64, request: [u8], mut wire: [u8],
- mut body: [u8], is_head: bool, deadline: u64, mut progress: blood_http.RequestProgress)
- -> (blood_http.Head,u64) needs { blood_dns.Linux, blood_http.Linux, std.Unsafe }
+ mut body: [u8], is_head: bool, deadline: u64, mut progress: blood_http_ext.RequestProgress)
+ -> (blood_http_ext.Head,u64) needs { blood_dns_ext.Linux, blood_http_ext.Linux, std.Unsafe, std.sys.Random }
  fails { ResolveExchangeError } {
  progress.sent = 0
  progress.delivery = .NotSent

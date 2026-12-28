@@ -1,0 +1,31 @@
+namespace blood_http_ext
+
+test "response status policy rejects prohibited bodies and separates handoff" {
+ let out = [0u8;128]
+ assert (try response_head(mut out,205,b"Reset Content",1)).is_err()
+ let n = response_head(mut out,205,b"Reset Content",0)?
+ assert std.bytes.eq(out[0..n],b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n")
+ assert (try parse_head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n",true)).is_err()
+ assert (try parse_head(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",true)).is_err()
+ assert response_body(200,true,false)? is .Empty
+ assert response_body(304,false,false)? is .Empty
+ assert response_body(200,false,true)? is .Tunnel
+ assert response_body(101,false,false)? is .Upgrade
+ assert response_body(103,false,false)? is .Informational
+}
+
+test "interim responses do not finish and expectations can be refused" {
+ let limits = StreamLimits { header_bytes: 256, body_bytes: 4, pending_bytes: 4,
+  request_ns: 100, idle_ns: 100 }
+ let s = ServerStream.new(limits,0)?
+ let head = [0u8;256]
+ let _ = s.feed_head(b"POST / HTTP/1.1\r\nHost: local\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",mut head)?
+ let h = s.finish_head(head)?
+ assert expectation(head,h)? is .Continue
+ let out = [0u8;128]
+ let _ = s.inform(mut out,100,b"Continue")?
+ let _ = s.inform(mut out,103,b"Early Hints")?
+ assert (try s.finish(1)).is_err()
+ let _ = s.refuse(mut out,417,b"Expectation Failed")?
+ assert !s.finish(2)?
+}

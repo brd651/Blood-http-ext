@@ -1,0 +1,70 @@
+namespace blood_http_ext
+
+priv struct OriginIdle { priv fd: i32, priv generation: u64, priv expires: u64 }
+pub linear struct OriginPool {
+ priv authority: Vec<u8>, priv host_end: u64, priv addresses: Vec<Address>, priv generation: u64,
+ priv expires: u64, priv serial: u64, priv capacity: u64, priv idle_ns: u64,
+ priv idle: Vec<OriginIdle>, priv port: u16, priv once: bool, priv used_once: bool,
+ priv owner: u64, priv active: u64, priv active_limit: u64, priv total_limit: u64,
+ priv ceiling: u64, priv notify: i32, priv scratch: u64,
+}
+pub fn OriginPool.new(authority: [u8], capacity: u64, idle_ns: u64) -> OriginPool fails { Error } {
+ if capacity > 256 { fail Error.Invalid }
+ let .Some((host_end,port)) = authority_parts(authority,false) else { fail Error.Invalid }
+ let name: Vec<u8> = []
+ for c in authority { name.push(c) }
+ OriginPool { authority: name, host_end, addresses: [], generation: 0, expires: 0,
+  serial: std.sync.next_unique_id(), owner: std.sync.next_unique_id(), capacity, idle_ns, idle: [],
+  port, once: false, used_once: false, active: 0, active_limit: 256, total_limit: 256,
+  ceiling: 65536, notify: -1, scratch: 0 }
+}
+priv fn held(p: OriginPool) -> u64 {
+ let count = p.active
+ for slot in p.idle { if slot.fd >= 0 { count += 1 } }
+ count
+}
+/// A full pool rejects admission immediately. Callers may wait in their own
+/// bounded queue using the original deadline and cancellation scope.
+pub fn OriginPool.limits(mut p: OriginPool, active: u64, total: u64)
+ needs { Linux, std.Unsafe } fails { Error } {
+ reap(mut p)
+ if active == 0 || active > total || total > p.ceiling || total < held(p) || active < p.active { fail Error.Invalid }
+ p.active_limit = active
+ p.total_limit = total
+}
+pub fn OriginPool.active(mut p: OriginPool) -> u64 needs { Linux, std.Unsafe } { reap(mut p); p.active }
+pub fn OriginPool.update(mut p: OriginPool, addresses: [Address], expires: u64,
+ generation: u64) needs { Linux, std.Unsafe } fails { Error } {
+ if addresses.len() == 0 || addresses.len() > 256 { fail Error.Invalid }
+ for address in addresses {
+  let port = match address { .V4 { port, .. } => port, .V6 { port, .. } => port }
+  if port != p.port { fail Error.Invalid }
+ }
+ for slot in p.idle { if slot.fd >= 0 { let _ = try close(move Socket { fd: slot.fd }) } }
+ p.idle.clear()
+ p.addresses.clear()
+ for address in addresses { p.addresses.push(address) }
+ p.expires = expires
+ p.generation = generation
+ p.serial = std.sync.next_unique_id()
+ p.once = false
+ p.used_once = false
+}
+/// Admit a zero-TTL answer for one exchange without caching the connection.
+pub fn OriginPool.update_once(mut p: OriginPool, addresses: [Address], generation: u64)
+ needs { Linux, std.Unsafe } fails { Error } {
+ p.update(addresses,std.u64.MAX,generation)?
+ p.once = true
+}
+pub fn OriginPool.fresh(p: OriginPool, now: u64, generation: u64) -> bool {
+ !p.once && p.addresses.len() != 0 && now < p.expires && p.generation == generation
+}
+/// Check the DNS hostname and port against the authority bound to this pool.
+pub fn OriginPool.matches_host(p: OriginPool, host: [u8], port: u16) -> bool {
+ host.len() == p.host_end && port == p.port && eq_ci(host,p.authority.view_of()[0..p.host_end])
+}
+pub fn OriginPool.close(move p: OriginPool) needs { Linux, std.Unsafe } {
+ let OriginPool { idle, notify, scratch, .. } = move p
+ for slot in idle { if slot.fd >= 0 { let _ = try close(move Socket { fd: slot.fd }) } }
+ if notify >= 0 { let _ = Linux.call(3,notify.to_u64(),0,0,0,0,0); Linux.free(scratch) }
+}

@@ -15,12 +15,12 @@ if not os.getenv("BLOOD_TLS"):
     raise SystemExit("Set BLOOD_TLS to the existing native TLS workspace with pkg/tls/io")
 TLS = Path(os.environ["BLOOD_TLS"]).resolve()
 parts = [
-    "blood-http/packages/http", "blood-http/adapters/dns", "blood-http/adapters/tls",
-    "blood-http/integration/consumer", "blood-runtime/packages/resources",
-    "blood-runtime/packages/system", "blood-dns/packages/dns",
-    "blood-crypto/packages/blood_crypto", "blood-capture/packages/capture",
-    "blood-compression/packages/compression", "blood-compression/adapters/index",
-    "blood-storage/packages/storage", "blood-storage/adapters/runtime",
+    "blood-http-ext/packages/http_ext", "blood-http-ext/adapters/dns", "blood-http-ext/adapters/tls",
+    "blood-http-ext/integration/consumer", "blood-runtime/packages/resources",
+    "blood-runtime/packages/system", "blood-dns-ext/packages/dns_ext",
+    "blood-crypto-ext/packages/crypto_ext", "blood-capture-ext/packages/capture_ext",
+    "blood-compression-ext/packages/compression_ext", "blood-compression-ext/adapters/index",
+    "blood-storage-ext/packages/storage_ext", "blood-storage-ext/adapters/runtime",
     "blood-runtime/packages/blocking", "blood-runtime/packages/asyncio",
 ]
 errors = []
@@ -64,17 +64,18 @@ def peer(sock):
 def stage(folder, port):
     for path in parts:
         repo, relative = path.split("/", 1)
-        origin = HTTP if repo == "blood-http" else ROOT / repo
+        origin = HTTP if repo == "blood-http-ext" else ROOT / repo
         shutil.copytree(origin / relative, folder / path, ignore=shutil.ignore_patterns(".work", ".blood"))
     for path in ("pkg/tls", "pkg/verify"):
         shutil.copytree(TLS / path, folder / path, ignore=shutil.ignore_patterns(".work", ".blood"))
     if provider_digest(folder) != PROVIDER:
         raise SystemExit("Expected the pinned native TLS Milestone 3 source set")
     members = parts + ["pkg/tls", "pkg/tls/io", "pkg/verify"]
+    shutil.copyfile(ROOT / "blood-compression-ext/package.lock", folder / "package.lock")
     (folder / "workspace.blood").write_text(
         'Workspace { members: ' + json.dumps(members) + ', toolchain: "0.0.25" }\n')
-    (folder / "blood-http/integration/consumer/peer.blood").write_text(
-        f'namespace blood_integration\npriv const LOCAL_DNS_PORT: u16 = {port}\n')
+    (folder / "blood-http-ext/integration/consumer/peer.blood").write_text(
+        f'namespace blood_ext_integration\npriv const LOCAL_DNS_PORT: u16 = {port}\n')
 
 
 with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM) as dns:
@@ -88,9 +89,9 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM)
             before = len(queries)
             env = dict(os.environ, BLOOD_OFFLINE="1", BLOOD_THREADS=str(threads),
                        BLOOD_NO_VERDICT_CACHE="1", BLOOD_TOOLCHAIN="0.0.25")
-            subprocess.run([env.get("BLOOD", "blood"), "test", "blood_integration",
+            subprocess.run([env.get("BLOOD", "blood"), "test", "blood_ext_integration",
                             "--engine", "native", *flags], cwd=folder, env=env, check=True, timeout=420)
-            subprocess.run([env.get("BLOOD", "blood"), "test", "blood_http_tls",
+            subprocess.run([env.get("BLOOD", "blood"), "test", "blood_http_ext_tls",
                             "--engine", "native", *flags], cwd=folder, env=env, check=True, timeout=420)
             assert not errors, errors
             assert queries[before:].count(1) >= 12 and queries[before:].count(28) >= 12, queries

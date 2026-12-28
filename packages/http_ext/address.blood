@@ -1,0 +1,35 @@
+namespace blood_http_ext
+
+@derive(Copy)
+pub enum Address {
+ V4 { ip: u32, port: u16 },
+ V6 { hi: u64, lo: u64, port: u16, scope: u32 },
+}
+// The caller supplies an aligned std.os.SockAddrIn allocation.
+priv fn encode(p: u64, addr: Address) -> u32 needs { std.Unsafe } {
+ let address = match addr {
+  .V4 { ip, port } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip),port),
+  .V6 { hi, lo, port, scope } => {
+   let octets = [0u8;16]
+   std.bytes.store_u64_be_slice(mut octets,0,hi)
+   std.bytes.store_u64_be_slice(mut octets,8,lo)
+   std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(octets),port,scope)
+  },
+ }
+ let (packed,size) = std.os.sockaddr_encode(address)
+ std.ffi.MutPtr.from_raw<std.os.SockAddrIn>(p).write(packed)
+ size
+}
+
+priv fn decode(p: u64, size: u32) -> Address needs { std.Unsafe } fails { Error } {
+ let packed = std.ffi.Ptr.from_raw<std.os.SockAddrIn>(p).read()
+ let addr = std.os.sockaddr_decode(packed,size) catch { _ => fail Error.Protocol }
+ match addr {
+  .V4 { ip, port } => .V4 { ip: ip.bits(), port },
+  .V6 { ip, port, scope_id } => {
+   if packed.addr != 0 { fail Error.Protocol }
+   let bytes = ip.octets()
+   .V6 { hi: std.bytes.load_u64_be(bytes,0), lo: std.bytes.load_u64_be(bytes,8), port, scope: scope_id }
+  },
+ }
+}

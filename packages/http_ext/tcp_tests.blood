@@ -1,0 +1,25 @@
+namespace blood_http_ext
+
+test "local TCP client and server exchange" {
+ provide { Linux, std.Unsafe } {
+  let deadline = std.perf.now_ns()+2000000000
+  let server = listen(.V4 { ip: 0x7f000001, port: 0 },8)?
+  defer { let _ = try close(move server) }
+  let client = connect(local_addr(server)?,deadline)?
+  defer { let _ = try close(move client) }
+  let peer = accept(server,deadline)?
+  defer { let _ = try close(move peer) }
+  let request = [0u8;256]
+  let n = request_head(mut request,b"POST",b"/",b"localhost",3)?
+  write_all(client,request[0..n],deadline)?
+  write_all(client,b"abc",deadline)?
+  let wire = [0u8;512]
+  let body = [0u8;64]
+  let (_,count,_,_) = read_message(peer,mut wire,0,mut body,false,false,deadline)?
+  assert count == 3 && std.bytes.eq(body[0..count],b"abc")
+  let scratch = [0u8;128]
+  respond(peer,mut scratch,200,b"OK",b"done",deadline)?
+  let (_,size,_,_) = read_message(client,mut wire,0,mut body,true,false,deadline)?
+  assert size == 4 && std.bytes.eq(body[0..size],b"done")
+ }
+}

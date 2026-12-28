@@ -1,0 +1,19 @@
+namespace blood_http_ext
+
+/// Decode a complete chunked body into caller storage. Returns decoded and consumed bytes.
+/// Chunk extensions are ignored after validation. Trailers are checked and discarded.
+pub fn decode_chunks(data: [u8], mut out: [u8]) -> (u64,u64) fails { Error } {
+ let reader = BodyReader.new(.Chunked,MAX_BODY)
+ let (used,n) = reader.feed(data,mut out,true)?
+ if !reader.done() { fail Error.NoSpace }
+ (n,used)
+}
+
+/// Encode one nonempty chunk, or the final zero chunk for empty input.
+pub fn encode_chunk(mut out: [u8], data: [u8]) -> u64 fails { Error } {
+ if data.len() > MAX_BODY { fail Error.TooLarge }
+ let p = number(mut out,0,data.len(),16)?
+ p = append(mut out,p,b"\r\n")?
+ p = append(mut out,p,data)?
+ append(mut out,p,b"\r\n")?
+}

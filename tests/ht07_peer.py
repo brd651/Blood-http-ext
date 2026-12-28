@@ -18,7 +18,7 @@ version = subprocess.check_output([GO, "version"], env=ENV, text=True)
 if "go1.27.5 " not in version:
     raise SystemExit("Go 1.27.5 is required for this optional comparison")
 
-with tempfile.TemporaryDirectory(prefix="blood-http-ht07-") as tmp:
+with tempfile.TemporaryDirectory(prefix="blood-http-ext-ht07-") as tmp:
     root = Path(tmp)
     peer = root / "peer"
     subprocess.run([GO, "build", "-o", str(peer), str(ROOT / "tests/ht07_peer.go")],
@@ -29,14 +29,14 @@ with tempfile.TemporaryDirectory(prefix="blood-http-ht07-") as tmp:
         addresses = json.loads(server.stdout.readline())
         a, b = addresses["a"], addresses["b"]
         pa, pb = a.rsplit(":", 1)[1], b.rsplit(":", 1)[1]
-        shutil.copytree(ROOT / "packages/http", root / "packages/http")
+        shutil.copytree(ROOT / "packages/http_ext", root / "packages/http_ext")
         consumer = root / "consumer"
         consumer.mkdir()
         (root / "workspace.blood").write_text(
-            'Workspace { members: ["packages/http", "consumer"], toolchain: "0.0.25" }\n')
+            'Workspace { members: ["packages/http_ext", "consumer"], toolchain: "0.0.25" }\n')
         (consumer / "package.blood").write_text(
             'Package { name: "ht07_consumer", ffi: Ffi {}, deps: ['
-            'Dep { name: "blood_http", source: .Path { path: "../packages/http" }, allow_ffi: true } ] }\n')
+            'Dep { name: "blood_http_ext", source: .Path { path: "../packages/http_ext" }, allow_ffi: true } ] }\n')
         source = (ROOT / "tests/ht07_consumer.blood").read_text()
         for key, value in {"PORT_A": pa, "PORT_B": pb, "AUTH_A": a, "AUTH_B": b}.items():
             source = source.replace(key, value)

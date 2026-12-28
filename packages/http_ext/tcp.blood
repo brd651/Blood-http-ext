@@ -1,0 +1,64 @@
+namespace blood_http_ext
+
+pub fn listen(addr: Address, backlog: u32) -> Socket needs { Linux, std.Unsafe } fails { Error } {
+ if backlog == 0 || backlog > 0x7fffffff { fail Error.Invalid }
+ let socket = create(addr)?
+ let p = alloc(136) catch { e => { let _ = try close(move socket); fail e } }
+ defer Linux.free(p)
+ let size = encode(p,addr)
+ let one = alloc(4) catch { e => { let _ = try close(move socket); fail e } }
+ defer Linux.free(one)
+ std.ffi.MutPtr.from_raw<u32>(one).write(1)
+ if Linux.call(54,socket.fd.to_u64(),1,2,one,4,0) < 0 ||
+    Linux.call(49,socket.fd.to_u64(),p,size.to_u64(),0,0,0) < 0 ||
+    Linux.call(50,socket.fd.to_u64(),backlog.to_u64(),0,0,0,0) < 0 {
+  let e = os_error()
+  let _ = try close(move socket)
+  fail e
+ }
+ move socket
+}
+pub fn local_addr(socket: Socket) -> Address needs { Linux, std.Unsafe } fails { Error } {
+ let p = alloc(136)?
+ defer Linux.free(p)
+ std.ffi.MutPtr.from_raw<u32>(p+128).write(128)
+ if Linux.call(51,socket.fd.to_u64(),p,p+128,0,0,0) < 0 { fail os_error() }
+ decode(p,std.ffi.Ptr.from_raw<u32>(p+128).read())?
+}
+pub fn connect(addr: Address, deadline: u64) -> Socket needs { Linux, std.Unsafe } fails { Error } {
+ if std.tasks.scope_cancelled() { fail Error.Cancelled }
+ if std.perf.now_ns() >= deadline { fail Error.Timeout }
+ let socket = create(addr)?
+ let p = alloc(136) catch { e => { let _ = try close(move socket); fail e } }
+ defer Linux.free(p)
+ let size = encode(p,addr)
+ let n = Linux.call(42,socket.fd.to_u64(),p,size.to_u64(),0,0,0)
+ if n < 0 {
+  let e = errno()
+  if e != 115 && e != 4 {
+   let _ = try close(move socket); fail Error.Os { code: e }
+  }
+  match try ready(socket,4,deadline) {
+   .Err(err) => { let _ = try close(move socket); fail err },
+   .Ok(_) => (),
+  }
+  std.ffi.MutPtr.from_raw<u32>(p).write(0)
+  std.ffi.MutPtr.from_raw<u32>(p+4).write(4)
+  if Linux.call(55,socket.fd.to_u64(),1,4,p,p+4,0) < 0 {
+   let err = os_error(); let _ = try close(move socket); fail err
+  }
+  let code = std.ffi.Ptr.from_raw<i32>(p).read()
+  if code != 0 { let _ = try close(move socket); fail Error.Os { code } }
+ }
+ move socket
+}
+pub fn accept(listener: Socket, deadline: u64) -> Socket needs { Linux, std.Unsafe } fails { Error } {
+ loop {
+  ready(listener,1,deadline)?
+  let fd = Linux.call(288,listener.fd.to_u64(),0,0,0x80800,0,0)
+  if fd >= 0 { return owned(fd)? }
+  let e = errno()
+  if e != 4 && e != 11 { fail Error.Os { code: e } }
+ }
+ owned(-1)?
+}
